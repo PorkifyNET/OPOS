@@ -2555,10 +2555,24 @@ static void user_linux_fill_stat(struct linux_stat *stat,
  * storage or program folder ("/disk", "/disk/Users", ...). Such a folder
  * may be stat'ed, not listed: Linux programs check each part of a path
  * (sqlite3 resolving links, for one), and the program knows these names
- * already.
+ * already. The same holds for the program's own file and the folders on
+ * the way to it: musl's realpath("/proc/self/exe") checks each of them,
+ * and Wine finds its libraries that way (docs/windows-programs.md).
  */
 static bool user_path_leads_to_own(const struct user_process *process,
                                    const char *path, size_t length) {
+    size_t exe_length = process->exe_path_length;
+    if (length > 0 && length <= exe_length
+        && (length == exe_length || process->exe_path[length] == '/'
+            || length == 1)) {
+        size_t i = 0;
+        while (i < length && process->exe_path[i] == path[i]) {
+            i++;
+        }
+        if (i == length) {
+            return true;
+        }
+    }
     const char *own[2] = {process->identity.private_path,
                           process->identity.program_folder};
     for (size_t k = 0; k < 2; k++) {

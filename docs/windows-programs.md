@@ -85,11 +85,18 @@ contexts, CPU faults delivered as `SIGSEGV`, `SIGILL`, `SIGFPE`,
 Gap 6 is half closed (2026-12-08): `ARCH_SET_GS` and `ARCH_GET_GS`
 give each thread its own GS base, where Wine keeps the TEB. Without it
 `wineboot` looped forever on a fault it could not handle. 32-bit code
-segments are still missing. Wine now stops with `could not load
-kernel32.dll, status c0000135`: it finds `C:` through the symlink
-`dosdevices/c:` (to `../drive_c`), and OPOS has neither `symlink` (88)
-nor file names with `:` on FAT. Other missing calls: `epoll` (Wine
-falls back to `poll`) and `userfaultfd` (323, optional).
+segments are still missing.
+
+Symlinks (2026-12-08): Wine finds `C:` through the link
+`dosdevices/c:` to `../drive_c`. OPOS now stores links on FAT as Cygwin
+does (a SYSTEM file with `!<symlink>` and the target) and allows
+`:` and the other characters Windows forbids in names, stored as
+U+F000 plus the character (`docs/linux-programs.md`). Windows code
+runs now: `wineboot` starts, then fails to delay-load `shell32.dll`
+(`SHGetSpecialFolderPathW`), and wineserver ends on an assertion
+(`release_object: obj->refcount`). Missing calls: the `xattr` calls
+(190, 191, 193; Wine keeps DOS attributes there), `epoll` (Wine falls
+back to `poll`) and `userfaultfd` (323, optional).
 
 Still open: which Wine release has the most complete Wayland driver.
 

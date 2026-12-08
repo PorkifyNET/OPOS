@@ -617,6 +617,68 @@ static bool vfs_resolve_parent(const char *path, size_t path_length,
     return true;
 }
 
+#define VFS_LINK_MAGIC "!<symlink>"
+#define VFS_LINK_MAGIC_LENGTH 10
+#define VFS_LINK_FILE_MAX (VFS_LINK_MAGIC_LENGTH + 2 * VFS_LINK_TARGET_MAX + 4)
+
+/* The node's link target, when it is a symlink (current volume). */
+static bool node_link_target(const struct fat16_node *node, char *target,
+                             size_t capacity, size_t *target_length) {
+    if ((node->attributes & FAT16_ATTRIBUTE_SYSTEM) == 0
+        || (node->attributes & FAT16_ATTRIBUTE_DIRECTORY) != 0
+        || node->size <= VFS_LINK_MAGIC_LENGTH
+        || node->size > VFS_LINK_FILE_MAX) {
+        return false;
+    }
+    static uint8_t data[VFS_LINK_FILE_MAX];
+    size_t got;
+    if (!fat16_read_node_at(node, 0, data, node->size, &got)
+        || got != node->size) {
+        return false;
+    }
+    for (size_t i = 0; i < VFS_LINK_MAGIC_LENGTH; i++) {
+        if (data[i] != (uint8_t)VFS_LINK_MAGIC[i]) {
+            return false;
+        }
+    }
+    size_t at = VFS_LINK_MAGIC_LENGTH;
+    bool wide = got >= at + 2 && data[at] == 0xff && data[at + 1] == 0xfe;
+    size_t length = 0;
+    if (wide) {
+        for (at += 2; at + 1 < got; at += 2) {
+            uint16_t c = (uint16_t)(data[at] | data[at + 1] << 8);
+            if (c == 0) {
+                break;
+            }
+            if (c > 0x7f || length + 1 >= capacity) {
+                return false; /* ASCII only, as OPOS names are */
+            }
+            target[length++] = (char)c;
+        }
+    } else {
+        for (; at < got && data[at] != 0; at++) {
+            if (length + 1 >= capacity) {
+                return false;
+            }
+            target[length++] = (char)data[at];
+        }
+    }
+    if (length == 0) {
+        return false;
+    }
+    target[length] = '\0';
+    if (target_length != NULL) {
+        *target_length = length;
+    }
+    return true;
+}
+
+static bool node_is_link(const struct fat16_node *node) {
+    char target[VFS_LINK_TARGET_MAX + 1];
+    return (node->attributes & FAT16_ATTRIBUTE_SYSTEM) != 0
+        && node_link_target(node, target, sizeof(target), NULL);
+}
+
 static bool resolved_file(const char *path, size_t path_length,
                           struct fat16_node *node) {
     struct vfs_resolved_node resolved;
@@ -1432,6 +1494,7 @@ bool vfs_stat(const char *path, size_t path_length,
             .size = resolved.node.size,
             .inode = node_inode(&resolved.node),
             .read_only = false,
+            .symlink = node_is_link(&resolved.node),
         };
     }
     return true;
@@ -1571,6 +1634,7 @@ static bool directory_entry_at(uint32_t directory_cluster, size_t index,
                 ? VFS_NODE_DIRECTORY : VFS_NODE_FILE,
             .size = node.size,
             .inode = node_inode(&node),
+            .symlink = node_is_link(&node),
         };
         for (size_t i = 0; i <= name_length && i < sizeof(entry->name); i++) {
             entry->name[i] = name[i];
@@ -1689,6 +1753,215 @@ bool vfs_object_directory_entry_at(vfs_object_handle handle, size_t index,
  * done, not after every sector it writes: a flush per sector made writing
  * a large file take minutes. Batches nest (block_begin_batch).
  */
+bool vfs_read_link(const char *path, size_t path_length, char *target,
+                   size_t capacity, size_t *target_length) {
+    char backing[512];
+    size_t backing_length;
+    if (vfs_disk_root_backing_path(path, path_length, backing,
+                                   sizeof(backing), &backing_length)) {
+        return vfs_read_link(backing, backing_length, target, capacity,
+                             target_length);
+    }
+    struct vfs_resolved_node resolved;
+    return target != NULL && target_length != NULL
+        && disk_prefix_length(path, path_length, NULL) != 0
+        && vfs_resolve(path, path_length, &resolved) && !resolved.root
+        && node_link_target(&resolved.node, target, capacity, target_length);
+}
+
+static bool vfs_create_link_unbatched(const char *path, size_t path_length,
+                                      const char *target,
+                                      size_t target_length) {
+    struct vfs_resolved_node existing;
+    if (target == NULL || target_length == 0
+        || target_length > VFS_LINK_TARGET_MAX
+        || path_is_disk_root_alias(path, path_length)
+        || vfs_resolve(path, path_length, &existing)) {
+        return false;
+    }
+    for (size_t i = 0; i < target_length; i++) {
+        if (target[i] == '\0') {
+            return false;
+        }
+    }
+    uint32_t parent_cluster;
+    const char *name;
+    size_t name_length;
+    struct fat16_node node;
+    if (!vfs_resolve_parent(path, path_length, &parent_cluster, &name,
+                            &name_length)
+        || !fat16_create_named(parent_cluster, name, name_length, false,
+                               &node)) {
+        return false;
+    }
+    static uint8_t data[VFS_LINK_MAGIC_LENGTH + VFS_LINK_TARGET_MAX + 1];
+    size_t size = 0;
+    for (size_t i = 0; i < VFS_LINK_MAGIC_LENGTH; i++) {
+        data[size++] = (uint8_t)VFS_LINK_MAGIC[i];
+    }
+    for (size_t i = 0; i < target_length; i++) {
+        data[size++] = (uint8_t)target[i];
+    }
+    data[size++] = 0;
+    size_t written;
+    if (!fat16_write_node_at(&node, 0, data, size, &written)
+        || written != size
+        || !fat16_set_node_attributes(&node, FAT16_ATTRIBUTE_ARCHIVE
+                                      | FAT16_ATTRIBUTE_SYSTEM)) {
+        (void)fat16_delete_node(&node);
+        return false;
+    }
+    return true;
+}
+
+bool vfs_create_link(const char *path, size_t path_length,
+                     const char *target, size_t target_length) {
+    block_begin_batch();
+    bool ok = vfs_create_link_unbatched(path, path_length, target,
+                                        target_length);
+    return block_end_batch() && ok;
+}
+
+/* Appends one component to a normalized absolute path ("." and ".."
+   handled). */
+static bool link_path_push(char *path, size_t capacity, size_t *length,
+                           const char *component, size_t component_length) {
+    if (component_length == 0
+        || (component_length == 1 && component[0] == '.')) {
+        return true;
+    }
+    if (component_length == 2 && component[0] == '.' && component[1] == '.') {
+        while (*length > 1 && path[*length - 1] != '/') {
+            (*length)--;
+        }
+        if (*length > 1) {
+            (*length)--;
+        }
+        return true;
+    }
+    if (*length + (*length > 1) + component_length > capacity) {
+        return false;
+    }
+    if (*length > 1) {
+        path[(*length)++] = '/';
+    }
+    for (size_t i = 0; i < component_length; i++) {
+        path[(*length)++] = component[i];
+    }
+    return true;
+}
+
+static bool link_path_push_all(char *path, size_t capacity, size_t *length,
+                               const char *text, size_t text_length) {
+    size_t start = 0;
+    while (start < text_length) {
+        size_t end = start;
+        while (end < text_length && text[end] != '/') {
+            end++;
+        }
+        if (!link_path_push(path, capacity, length, text + start,
+                            end - start)) {
+            return false;
+        }
+        start = end + 1;
+    }
+    return true;
+}
+
+int vfs_follow_links(const char *path, size_t path_length, bool follow_last,
+                     char *out, size_t capacity, size_t *out_length) {
+    static char work[512];
+    static char next[512];
+    static char target[VFS_LINK_TARGET_MAX + 1];
+    if (path == NULL || out == NULL || out_length == NULL
+        || path_length == 0 || path_length > sizeof(work)) {
+        return -36;
+    }
+    size_t work_length = path_length;
+    for (size_t i = 0; i < path_length; i++) {
+        work[i] = path[i];
+    }
+    for (int hops = 0;; hops++) {
+        char backing[512];
+        size_t backing_length;
+        const char *walk = work;
+        size_t walk_length = work_length;
+        if (vfs_disk_root_backing_path(work, work_length, backing,
+                                       sizeof(backing), &backing_length)) {
+            walk = backing;
+            walk_length = backing_length;
+        }
+        size_t volume;
+        size_t prefix = disk_prefix_length(walk, walk_length, &volume);
+        bool replaced = false;
+        if (prefix != 0 && fat16_use(volume) && fat16_mounted()
+            && walk_length > prefix + 1 && walk[prefix] == '/') {
+            uint32_t directory_cluster = 0;
+            size_t start = prefix + 1;
+            while (start < walk_length) {
+                size_t end = start;
+                while (end < walk_length && walk[end] != '/') {
+                    end++;
+                }
+                struct fat16_node node;
+                if (end == start
+                    || !fat16_lookup_name(directory_cluster, walk + start,
+                                          end - start, &node)) {
+                    break;
+                }
+                bool last = end >= walk_length;
+                size_t target_length;
+                if ((!last || follow_last)
+                    && (node.attributes & FAT16_ATTRIBUTE_SYSTEM) != 0
+                    && node_link_target(&node, target, sizeof(target),
+                                        &target_length)) {
+                    if (hops >= 40) {
+                        return -40;
+                    }
+                    size_t next_length = 1;
+                    next[0] = '/';
+                    if (target[0] != '/'
+                        && !link_path_push_all(next, sizeof(next),
+                                               &next_length, walk,
+                                               start - 1)) {
+                        return -36;
+                    }
+                    if (!link_path_push_all(next, sizeof(next), &next_length,
+                                            target, target_length)
+                        || !link_path_push_all(next, sizeof(next),
+                                               &next_length, walk + end,
+                                               walk_length - end)) {
+                        return -36;
+                    }
+                    for (size_t i = 0; i < next_length; i++) {
+                        work[i] = next[i];
+                    }
+                    work_length = next_length;
+                    replaced = true;
+                    break;
+                }
+                if (last || (node.attributes & FAT16_ATTRIBUTE_DIRECTORY) == 0
+                    || node.first_cluster < 2) {
+                    break;
+                }
+                directory_cluster = node.first_cluster;
+                start = end + 1;
+            }
+        }
+        if (!replaced) {
+            break;
+        }
+    }
+    if (work_length > capacity) {
+        return -36;
+    }
+    for (size_t i = 0; i < work_length; i++) {
+        out[i] = work[i];
+    }
+    *out_length = work_length;
+    return 0;
+}
+
 bool vfs_object_resize(vfs_object_handle handle, uint32_t new_size) {
     block_begin_batch();
     bool ok = vfs_object_resize_unbatched(handle, new_size);

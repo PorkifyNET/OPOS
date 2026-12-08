@@ -200,6 +200,10 @@
 #define LINUX_MODE_FIFO 0010000
 #define LINUX_MODE_REGULAR 0100000
 #define LINUX_DIRECTORY_TYPE 4
+#define LINUX_LINK_TYPE 10
+#define LINUX_MODE_LINK 0120000
+#define LINUX_O_NOFOLLOW 0x20000
+#define LINUX_AT_SYMLINK_NOFOLLOW 0x100
 #define LINUX_REGULAR_TYPE 8
 #define KERNEL_CODE_SELECTOR 0x28
 #define KERNEL_DATA_SELECTOR 0x30
@@ -2265,10 +2269,18 @@ static bool user_path_prefix_equal(const char *path, size_t path_length,
                                    const char *prefix,
                                    size_t prefix_length);
 
-static int64_t user_resolve_file_path(struct user_process *process,
-                                      int64_t directory_descriptor,
-                                      uintptr_t path_address, char path[],
-                                      size_t *path_length) {
+/*
+ * A program's path as an OPOS path: relative to the working folder or a
+ * directory descriptor, "." and ".." removed, /tmp mapped, and symlinks
+ * followed (the last component's only when follow_last: lstat, readlink,
+ * unlink, rename and the like act on the link itself). Callers check
+ * permissions on the result, so a link cannot reach further than its
+ * target's own path could.
+ */
+static int64_t user_resolve_path(struct user_process *process,
+                                 int64_t directory_descriptor,
+                                 uintptr_t path_address, char path[],
+                                 size_t *path_length, bool follow_last) {
     if (process == NULL || path == NULL || path_length == NULL) {
         return -22;
     }
@@ -2357,8 +2369,21 @@ static int64_t user_resolve_file_path(struct user_process *process,
         user_rewrite_path(path, &output_length, "/tmp", 4, tmp,
                           tmp_length);
     }
+    int followed = vfs_follow_links(path, output_length, follow_last, path,
+                                    USER_FILE_PATH_CAPACITY, &output_length);
+    if (followed != 0) {
+        return followed;
+    }
     *path_length = output_length;
     return 0;
+}
+
+static int64_t user_resolve_file_path(struct user_process *process,
+                                      int64_t directory_descriptor,
+                                      uintptr_t path_address, char path[],
+                                      size_t *path_length) {
+    return user_resolve_path(process, directory_descriptor, path_address,
+                             path, path_length, true);
 }
 
 /* Real-time clock as decimal YYYYMMDDhhmmss, or 0 when unreadable. */
@@ -2709,10 +2734,17 @@ static int64_t user_linux_open_file(struct user_process *process,
 
     char path[USER_FILE_PATH_CAPACITY];
     size_t path_length;
-    int64_t copied = user_resolve_file_path(process, directory_descriptor,
-                                            path_address, path, &path_length);
+    int64_t copied = user_resolve_path(process, directory_descriptor,
+                                       path_address, path, &path_length,
+                                       (flags & LINUX_O_NOFOLLOW) == 0);
     if (copied != 0) {
         return copied;
+    }
+    if ((flags & LINUX_O_NOFOLLOW) != 0) {
+        struct vfs_metadata link;
+        if (vfs_stat(path, path_length, &link) && link.symlink) {
+            return -40;
+        }
     }
     bool modifies = access != LINUX_O_RDONLY
         || (flags & (LINUX_O_CREAT | LINUX_O_TRUNC)) != 0;
@@ -3110,15 +3142,16 @@ static bool user_path_leads_to_own(const struct user_process *process,
 static int64_t user_linux_stat_path(struct user_process *process,
                                     int64_t directory_descriptor,
                                     uintptr_t path_address,
-                                    uintptr_t stat_address) {
+                                    uintptr_t stat_address, bool follow) {
     if (!paging_user_range_valid(stat_address, sizeof(struct linux_stat),
                                  true, false)) {
         return -14;
     }
     char path[USER_FILE_PATH_CAPACITY];
     size_t path_length;
-    int64_t copied = user_resolve_file_path(process, directory_descriptor,
-                                            path_address, path, &path_length);
+    int64_t copied = user_resolve_path(process, directory_descriptor,
+                                       path_address, path, &path_length,
+                                       follow);
     if (copied != 0) {
         return copied;
     }
@@ -3144,6 +3177,15 @@ static int64_t user_linux_stat_path(struct user_process *process,
     user_linux_fill_stat((struct linux_stat *)stat_address, &metadata);
     user_stat_private_mode(process, path, path_length,
                            (struct linux_stat *)stat_address);
+    if (metadata.symlink) {
+        struct linux_stat *stat = (struct linux_stat *)stat_address;
+        char target[VFS_LINK_TARGET_MAX + 1];
+        size_t target_length = 0;
+        (void)vfs_read_link(path, path_length, target, sizeof(target),
+                            &target_length);
+        stat->mode = LINUX_MODE_LINK | 0777;
+        stat->size = (int64_t)target_length;
+    }
     ((struct linux_stat *)stat_address)->uid = user_linux_uid(process);
     ((struct linux_stat *)stat_address)->gid = user_linux_uid(process);
     return 0;
@@ -3268,8 +3310,9 @@ static int64_t user_linux_make_directory(struct user_process *process,
                                          uintptr_t path_address) {
     char path[USER_FILE_PATH_CAPACITY];
     size_t path_length;
-    int64_t resolved = user_resolve_file_path(process, directory_descriptor,
-                                              path_address, path, &path_length);
+    int64_t resolved = user_resolve_path(process, directory_descriptor,
+                                         path_address, path, &path_length,
+                                         false);
     if (resolved != 0) {
         return resolved;
     }
@@ -3300,8 +3343,9 @@ static int64_t user_linux_remove(struct user_process *process,
                                  uintptr_t path_address, bool directory) {
     char path[USER_FILE_PATH_CAPACITY];
     size_t path_length;
-    int64_t resolved = user_resolve_file_path(process, directory_descriptor,
-                                              path_address, path, &path_length);
+    int64_t resolved = user_resolve_path(process, directory_descriptor,
+                                         path_address, path, &path_length,
+                                         false);
     if (resolved != 0) {
         return resolved;
     }
@@ -3413,15 +3457,15 @@ static int64_t user_linux_rename(struct user_process *process,
     char new_path[USER_FILE_PATH_CAPACITY];
     size_t old_path_length;
     size_t new_path_length;
-    int64_t resolved = user_resolve_file_path(
+    int64_t resolved = user_resolve_path(
         process, old_directory_descriptor, old_path_address,
-        old_path, &old_path_length);
+        old_path, &old_path_length, false);
     if (resolved != 0) {
         return resolved;
     }
-    resolved = user_resolve_file_path(
+    resolved = user_resolve_path(
         process, new_directory_descriptor, new_path_address,
-        new_path, &new_path_length);
+        new_path, &new_path_length, false);
     if (resolved != 0) {
         return resolved;
     }
@@ -3628,7 +3672,8 @@ static int64_t user_linux_getdents64(struct user_process *process,
             }
             name_length = entry.name_length;
             inode = entry.inode;
-            type = entry.type == VFS_NODE_DIRECTORY
+            type = entry.symlink ? LINUX_LINK_TYPE
+                : entry.type == VFS_NODE_DIRECTORY
                 ? LINUX_DIRECTORY_TYPE : LINUX_REGULAR_TYPE;
         }
         size_t record_length = (offsetof(struct linux_dirent64, name)
@@ -8169,7 +8214,7 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
     if (number == 4 || number == 6) {
         frame->rax = (uint64_t)user_linux_stat_path(
             process, LINUX_AT_FDCWD, (uintptr_t)frame->rdi,
-            (uintptr_t)frame->rsi);
+            (uintptr_t)frame->rsi, number == 4);
         return false;
     }
 
@@ -8563,12 +8608,13 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
     }
 
     if (number == 262) {
-        if ((frame->r10 & ~(uint64_t)0x100) != 0) {
+        if ((frame->r10 & ~(uint64_t)LINUX_AT_SYMLINK_NOFOLLOW) != 0) {
             frame->rax = (uint64_t)(int64_t)-22;
         } else {
             frame->rax = (uint64_t)user_linux_stat_path(
                 process, (int64_t)frame->rdi, (uintptr_t)frame->rsi,
-                (uintptr_t)frame->rdx);
+                (uintptr_t)frame->rdx,
+                (frame->r10 & LINUX_AT_SYMLINK_NOFOLLOW) == 0);
         }
         return false;
     }
@@ -8685,6 +8731,44 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
     /* readlink and readlinkat. FAT has no symbolic links, so a path that
        exists is not a link (EINVAL); /proc/self/exe names the program
        file, which musl's dynamic linker reads to expand $ORIGIN. */
+    /* symlink and symlinkat: a Cygwin-style link file (vfs_create_link).
+       The target is stored as given, unresolved. */
+    if (number == 88 || number == 266) {
+        uintptr_t target_address = (uintptr_t)frame->rdi;
+        int64_t directory = number == 266 ? (int64_t)frame->rsi
+                                          : LINUX_AT_FDCWD;
+        uintptr_t link_address = number == 266 ? (uintptr_t)frame->rdx
+                                               : (uintptr_t)frame->rsi;
+        char target[USER_FILE_PATH_CAPACITY];
+        size_t target_length;
+        char path[USER_FILE_PATH_CAPACITY];
+        size_t path_length;
+        int64_t result = user_copy_file_path(target_address, target,
+                                             &target_length);
+        if (result == 0 && target_length > VFS_LINK_TARGET_MAX) {
+            result = -36;
+        }
+        if (result == 0) {
+            result = user_resolve_path(process, directory, link_address,
+                                       path, &path_length, false);
+        }
+        struct vfs_metadata metadata;
+        if (result != 0) {
+        } else if (!user_path_allowed(process, path, path_length,
+                                      PERMISSION_WRITE)) {
+            result = -13;
+        } else if (vfs_stat(path, path_length, &metadata)) {
+            result = -17;
+        } else if (vfs_path_read_only(path, path_length)) {
+            result = -30;
+        } else if (!vfs_create_link(path, path_length, target,
+                                    target_length)) {
+            result = -2;
+        }
+        frame->rax = (uint64_t)result;
+        return false;
+    }
+
     if (number == 89 || number == 267) {
         int64_t directory = number == 267 ? (int64_t)frame->rdi : -100;
         uintptr_t path_address = number == 267 ? (uintptr_t)frame->rsi
@@ -8695,9 +8779,9 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                                      : (int64_t)frame->rdx;
         char path[USER_FILE_PATH_CAPACITY];
         size_t path_length = 0;
-        int64_t resolved = user_resolve_file_path(process, directory,
-                                                  path_address, path,
-                                                  &path_length);
+        int64_t resolved = user_resolve_path(process, directory,
+                                             path_address, path,
+                                             &path_length, false);
         static const char self_exe[] = "/proc/self/exe";
         bool is_self = resolved == 0
             && path_length == sizeof(self_exe) - 1;
@@ -8717,12 +8801,28 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
         } else if (size <= 0 || is_proc_dir) {
             frame->rax = (uint64_t)(int64_t)-22;
         } else if (!is_self) {
-            frame->rax = (uint64_t)(int64_t)(
-                !user_path_allowed(process, path, path_length,
+            char target[VFS_LINK_TARGET_MAX + 1];
+            size_t target_length;
+            if (!user_path_allowed(process, path, path_length,
                                    PERMISSION_READ)
-                    && !user_path_leads_to_own(process, path, path_length)
-                ? -13
-                : vfs_stat(path, path_length, &metadata) ? -22 : -2);
+                && !user_path_leads_to_own(process, path, path_length)) {
+                frame->rax = (uint64_t)(int64_t)-13;
+            } else if (vfs_read_link(path, path_length, target,
+                                     sizeof(target), &target_length)) {
+                size_t copied = target_length < (size_t)size
+                    ? target_length : (size_t)size;
+                if (!paging_user_range_valid(buffer, copied, true, false)) {
+                    frame->rax = (uint64_t)(int64_t)-14;
+                } else {
+                    for (size_t i = 0; i < copied; i++) {
+                        ((char *)buffer)[i] = target[i];
+                    }
+                    frame->rax = copied;
+                }
+            } else {
+                frame->rax = (uint64_t)(int64_t)(
+                    vfs_stat(path, path_length, &metadata) ? -22 : -2);
+            }
         } else if (process->exe_path_length == 0) {
             frame->rax = (uint64_t)(int64_t)-2;
         } else {

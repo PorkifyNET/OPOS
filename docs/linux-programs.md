@@ -429,6 +429,18 @@ Kernel changes:
   stack and the FPU state (`fxsave`). `rt_sigreturn` restores the
   context as the handler left it, changes included, and returns through
   `iretq`, so `rcx` and `r11` come back too.
+- **Symbolic links (Windows symlinks step).** `symlink` and `symlinkat`
+  (88, 266) make links on FAT the way Cygwin does: a file with the
+  SYSTEM attribute holding `!<symlink>` and the target, then a NUL
+  (Cygwin's UTF-16 form is read too). Other systems see a small file.
+  Paths follow links in every call (at most 40 per path, else
+  `ELOOP`); `lstat`, `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlink`,
+  `unlink`, `rename`, `mkdir` and `open(O_NOFOLLOW)` act on the link
+  itself, and `getdents64` reports `DT_LNK`. Targets are stored as
+  given; an absolute target is an OPOS path, without the private `/tmp`
+  mapping. Permissions are checked on the path the links lead to. File
+  names may hold `< > : " \ | ? *`, stored as U+F000 plus the character
+  as Cygwin and WSL do (Wine names its drives `dosdevices/c:`).
 - **CPU faults as signals (Windows signals step).** A fault in a program
   with a handler for its signal enters the handler: page faults and
   general protection give `SIGSEGV` (`si_addr` the faulting address for

@@ -30,6 +30,8 @@ struct vfs_metadata {
     size_t size;
     uint64_t inode;
     bool read_only;
+    /* A symbolic link (type is VFS_NODE_FILE): see vfs_read_link. */
+    bool symlink;
 };
 
 struct vfs_directory_entry {
@@ -38,7 +40,27 @@ struct vfs_directory_entry {
     enum vfs_node_type type;
     size_t size;
     uint64_t inode;
+    bool symlink;
 };
+
+/*
+ * Symbolic links on FAT, as Cygwin stores them: a file with the SYSTEM
+ * attribute holding "!<symlink>" and the target (UTF-8, then a NUL;
+ * Cygwin's UTF-16 form with a byte-order mark is read too). Other
+ * systems see a small file. The VFS itself never follows links; the
+ * Linux layer does (vfs_follow_links).
+ */
+#define VFS_LINK_TARGET_MAX 1024
+bool vfs_read_link(const char *path, size_t path_length, char *target,
+                   size_t capacity, size_t *target_length);
+bool vfs_create_link(const char *path, size_t path_length,
+                     const char *target, size_t target_length);
+/* path with every symlink in it replaced by its target (the last
+   component's only when follow_last), lexically normalized. Stops at
+   the first missing component. 0, -40 (ELOOP: over 40 links) or -36
+   (too long). */
+int vfs_follow_links(const char *path, size_t path_length, bool follow_last,
+                     char *out, size_t capacity, size_t *out_length);
 
 typedef uint32_t vfs_object_handle;
 

@@ -128,6 +128,12 @@
 #define USER_PROT_EXEC 0x04
 #define USER_PROT_READ 0x01
 #define USER_MMAP_RESERVED (1ULL << 62)
+#define USER_MMAP_SHARED 0x01
+/* In an mmap entry's flags: a MAP_SHARED page and its shared-page entry
+   (bits 32-45). user_mmap_flags leaves them out; paging never sees them. */
+#define USER_MMAP_SHARED_PAGE (1ULL << 61)
+#define USER_MMAP_SHARE_BITS (USER_MMAP_SHARED_PAGE | (0x3fffULL << 32))
+#define USER_MMAP_SHARE_ENTRY(flags) ((size_t)(((flags) >> 32) & 0x3fff))
 #define USER_ADDRESS_LIMIT 0x00007ffffffff000ULL
 #define LINUX_CLONE_VM 0x00000100ULL
 #define LINUX_CLONE_VFORK 0x00004000ULL
@@ -332,6 +338,8 @@ struct user_file_descriptor {
     uint8_t socket_family;
     uint8_t pipe_send_slot;
     uint8_t unix_listener;
+    /* MAP_SHARED pages of this file: user_shares index + 1, or 0. */
+    uint8_t share;
 };
 
 /* SCM_RIGHTS files in flight in an AF_UNIX pipe, given with the byte
@@ -994,10 +1002,16 @@ static uint64_t user_mmap_page(const struct user_process *process, size_t index)
     return chunk == NULL ? 0 : chunk[index % USER_MMAP_CHUNK_PAGES].page;
 }
 
-static uint64_t user_mmap_flags(const struct user_process *process, size_t index) {
+/* The flags as stored, shared-page bits included. */
+static uint64_t user_mmap_raw_flags(const struct user_process *process,
+                                    size_t index) {
     const struct user_mmap_entry *chunk =
         user_mmap_chunk(process, index / USER_MMAP_CHUNK_PAGES);
     return chunk == NULL ? 0 : chunk[index % USER_MMAP_CHUNK_PAGES].flags;
+}
+
+static uint64_t user_mmap_flags(const struct user_process *process, size_t index) {
+    return user_mmap_raw_flags(process, index) & ~USER_MMAP_SHARE_BITS;
 }
 
 /* Whether the page is mapped or reserved (with or without memory). */
@@ -1227,6 +1241,229 @@ static void user_mmap_record_interpreter(struct user_process *process,
     }
 }
 
+/*
+ * MAP_SHARED pages. Every mapping of one page of the same open file (the
+ * same descriptor, a dup, a fork, or one passed with SCM_RIGHTS), or of
+ * one shared anonymous mapping across fork, uses the same physical page.
+ * A share holds a reference to its open file until its last page goes.
+ * A page that was ever mapped writable is written back to the file (up
+ * to the file's size) on msync and when its last mapping goes.
+ * shortcut: separate open() calls of one file do not share pages, and
+ * read()/write() see mapped changes only once written back; a page cache
+ * in the VFS would fix both when a program needs that.
+ */
+#define USER_SHARES 64
+#define USER_SHARED_PAGES 16384
+#define USER_SHARED_HASH 32768
+
+struct user_share {
+    bool used;
+    bool has_file;
+    uint8_t file_slot;
+    uint64_t pages;
+};
+
+struct user_shared_page {
+    uint64_t physical;
+    uint64_t file_page;
+    uint32_t users;
+    uint8_t share;
+    bool written;
+};
+
+static struct user_share user_shares[USER_SHARES];
+static struct user_shared_page user_shared_pages[USER_SHARED_PAGES];
+static uint16_t user_shared_hash[USER_SHARED_HASH]; /* entry + 1; 0 empty */
+static size_t user_shared_next_free;
+
+static void user_release_file_slot(uint8_t slot);
+
+static size_t user_shared_bucket(uint8_t share, uint64_t file_page) {
+    uint64_t key = (file_page + 1) * 0x9e3779b97f4a7c15ULL
+        ^ ((uint64_t)share + 1) * 0xc2b2ae3d27d4eb4fULL;
+    return (size_t)(key >> 33) & (USER_SHARED_HASH - 1);
+}
+
+/* The entry for file_page of share, or USER_SHARED_PAGES. */
+static size_t user_shared_find(uint8_t share, uint64_t file_page) {
+    for (size_t slot = user_shared_bucket(share, file_page);
+         user_shared_hash[slot] != 0;
+         slot = (slot + 1) & (USER_SHARED_HASH - 1)) {
+        size_t entry = user_shared_hash[slot] - 1u;
+        if (user_shared_pages[entry].share == share
+            && user_shared_pages[entry].file_page == file_page) {
+            return entry;
+        }
+    }
+    return USER_SHARED_PAGES;
+}
+
+static void user_shared_unhash(size_t entry) {
+    const struct user_shared_page *page = &user_shared_pages[entry];
+    size_t hole = user_shared_bucket(page->share, page->file_page);
+    while (user_shared_hash[hole] != entry + 1) {
+        hole = (hole + 1) & (USER_SHARED_HASH - 1);
+    }
+    /* Backward-shift deletion keeps every probe chain unbroken. */
+    for (size_t next = (hole + 1) & (USER_SHARED_HASH - 1);
+         user_shared_hash[next] != 0;
+         next = (next + 1) & (USER_SHARED_HASH - 1)) {
+        const struct user_shared_page *moved =
+            &user_shared_pages[user_shared_hash[next] - 1u];
+        size_t home = user_shared_bucket(moved->share, moved->file_page);
+        bool stays = hole < next ? home > hole && home <= next
+                                 : home > hole || home <= next;
+        if (!stays) {
+            user_shared_hash[hole] = user_shared_hash[next];
+            hole = next;
+        }
+    }
+    user_shared_hash[hole] = 0;
+}
+
+static void user_shared_write_back(const struct user_shared_page *page) {
+    const struct user_share *share = &user_shares[page->share];
+    if (!page->written || !share->has_file) {
+        return;
+    }
+    struct user_file_descriptor *file = &open_files[share->file_slot];
+    struct vfs_metadata metadata;
+    uint8_t *data = physical_page_to_hhdm(page->physical);
+    uint64_t offset = page->file_page * PAGE_SIZE;
+    if (!file->used || data == NULL
+        || !vfs_object_metadata(file->object, &metadata)
+        || offset >= metadata.size) {
+        return;
+    }
+    size_t bytes = metadata.size - offset < PAGE_SIZE
+        ? (size_t)(metadata.size - offset) : PAGE_SIZE;
+    size_t written = 0;
+    (void)vfs_object_write_at(file->object, (size_t)offset, data, bytes,
+                              &written);
+}
+
+/* Ends a share that has no pages left. */
+static void user_share_drop_if_empty(uint8_t share) {
+    struct user_share *entry = &user_shares[share];
+    if (!entry->used || entry->pages != 0) {
+        return;
+    }
+    bool has_file = entry->has_file;
+    uint8_t slot = entry->file_slot;
+    *entry = (struct user_share){0};
+    if (has_file) {
+        open_files[slot].share = 0;
+        user_release_file_slot(slot);
+    }
+}
+
+/* Drops one mapping of a shared page; the last one frees it. */
+static bool user_shared_put(size_t entry) {
+    struct user_shared_page *page = &user_shared_pages[entry];
+    if (entry >= USER_SHARED_PAGES || page->users == 0) {
+        return false;
+    }
+    if (--page->users != 0) {
+        return true;
+    }
+    user_shared_write_back(page);
+    user_shared_unhash(entry);
+    uint8_t share = page->share;
+    bool freed = physical_page_free(page->physical);
+    *page = (struct user_shared_page){0};
+    user_shares[share].pages--;
+    user_share_drop_if_empty(share);
+    return freed;
+}
+
+/* The share for MAP_SHARED of file (NULL: a new anonymous one), or
+   USER_SHARES when none is free. */
+static size_t user_share_for(struct user_file_descriptor *file) {
+    if (file != NULL && file->share != 0) {
+        return file->share - 1u;
+    }
+    for (size_t i = 0; i < USER_SHARES; i++) {
+        if (!user_shares[i].used) {
+            user_shares[i] = (struct user_share){
+                .used = true,
+                .has_file = file != NULL,
+                .file_slot = file != NULL ? (uint8_t)(file - open_files) : 0,
+            };
+            if (file != NULL) {
+                file->references++;
+                file->share = (uint8_t)(i + 1);
+            }
+            return i;
+        }
+    }
+    return USER_SHARES;
+}
+
+/* The page for file_page of share with one more mapping (a new one is
+   zeroed and filled from the file); its entry goes to *entry. 0 when
+   memory or the table is full. */
+static uint64_t user_shared_get(uint8_t share, uint64_t file_page,
+                                bool writable, size_t *entry) {
+    size_t found = user_shared_find(share, file_page);
+    if (found == USER_SHARED_PAGES) {
+        for (size_t i = 0; i < USER_SHARED_PAGES; i++) {
+            size_t at = (user_shared_next_free + i) % USER_SHARED_PAGES;
+            if (user_shared_pages[at].users == 0) {
+                found = at;
+                break;
+            }
+        }
+        if (found == USER_SHARED_PAGES) {
+            return 0;
+        }
+        uint64_t physical = user_mmap_zeroed_page();
+        if (physical == 0) {
+            return 0;
+        }
+        const struct user_share *owner = &user_shares[share];
+        const struct user_file_descriptor *file =
+            owner->has_file ? &open_files[owner->file_slot] : NULL;
+        struct vfs_metadata metadata;
+        uint64_t offset = file_page * PAGE_SIZE;
+        if (file != NULL && vfs_object_metadata(file->object, &metadata)
+            && offset < metadata.size) {
+            size_t bytes = metadata.size - offset < PAGE_SIZE
+                ? (size_t)(metadata.size - offset) : PAGE_SIZE;
+            size_t read = 0;
+            if (!vfs_object_read_at(file->object, (size_t)offset,
+                                    physical_page_to_hhdm(physical), bytes,
+                                    &read)) {
+                (void)physical_page_free(physical);
+                return 0;
+            }
+        }
+        user_shared_pages[found] = (struct user_shared_page){
+            .physical = physical,
+            .file_page = file_page,
+            .share = share,
+        };
+        size_t slot = user_shared_bucket(share, file_page);
+        while (user_shared_hash[slot] != 0) {
+            slot = (slot + 1) & (USER_SHARED_HASH - 1);
+        }
+        user_shared_hash[slot] = (uint16_t)(found + 1);
+        user_shares[share].pages++;
+        user_shared_next_free = (found + 1) % USER_SHARED_PAGES;
+    }
+    user_shared_pages[found].users++;
+    user_shared_pages[found].written |= writable;
+    *entry = found;
+    return user_shared_pages[found].physical;
+}
+
+/* Frees one mmap page: a shared one through its count. */
+static bool user_mmap_free_page(uint64_t physical, uint64_t raw_flags) {
+    if ((raw_flags & USER_MMAP_SHARED_PAGE) != 0) {
+        return user_shared_put(USER_MMAP_SHARE_ENTRY(raw_flags));
+    }
+    return physical_page_free(physical);
+}
+
 static bool release_mmap_pages(struct user_process *process, size_t first_page,
                                size_t page_count) {
     if (process == NULL) {
@@ -1259,7 +1496,8 @@ static bool release_mmap_pages(struct user_process *process, size_t first_page,
             released = false;
             continue;
         }
-        if (!physical_page_free(physical_page)) {
+        if (!user_mmap_free_page(physical_page,
+                                 user_mmap_raw_flags(process, i))) {
             released = false;
             continue;
         }
@@ -3590,7 +3828,8 @@ static bool user_free_mmap_physical(struct user_process *process,
          chunk = user_mmap_next_chunk(process, chunk + 1)) {
         struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
         for (size_t i = 0; i < USER_MMAP_CHUNK_PAGES; i++) {
-            if (entries[i].page != 0 && !physical_page_free(entries[i].page)) {
+            if (entries[i].page != 0
+                && !user_mmap_free_page(entries[i].page, entries[i].flags)) {
                 released = false;
             }
             entries[i] = (struct user_mmap_entry) {0};
@@ -3686,11 +3925,12 @@ static bool user_map_cloned_process(struct user_process *process) {
         const struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
         for (size_t j = 0; entries != NULL && j < USER_MMAP_CHUNK_PAGES; j++) {
             size_t i = chunk * USER_MMAP_CHUNK_PAGES + j;
+            uint64_t flags = entries[j].flags & ~USER_MMAP_SHARE_BITS;
             if (entries[j].page != 0
-                && entries[j].flags != USER_MMAP_RESERVED
-                && (entries[j].flags == 0
+                && flags != USER_MMAP_RESERVED
+                && (flags == 0
                     || !paging_map_page(USER_MMAP_BASE + i * PAGE_SIZE,
-                                        entries[j].page, entries[j].flags))) {
+                                        entries[j].page, flags))) {
                 return false;
             }
         }
@@ -3950,7 +4190,12 @@ static int64_t user_linux_fork(struct user_process *parent,
             ? user_mmap_chunk(child, chunk) : NULL;
         for (size_t i = 0; cloned && i < USER_MMAP_CHUNK_PAGES; i++) {
             destination[i].flags = source[i].flags;
-            if (source[i].page != 0) {
+            if (source[i].page != 0
+                && (source[i].flags & USER_MMAP_SHARED_PAGE) != 0) {
+                destination[i].page = source[i].page;
+                user_shared_pages[USER_MMAP_SHARE_ENTRY(source[i].flags)]
+                    .users++;
+            } else if (source[i].page != 0) {
                 cloned = user_clone_page_array(&source[i].page, 1,
                                                &destination[i].page);
             }
@@ -8973,11 +9218,13 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             || (frame->rdx & (USER_PROT_WRITE | USER_PROT_EXEC))
                 == (USER_PROT_WRITE | USER_PROT_EXEC)
             || (frame->r10 & ~(uint64_t)(USER_MMAP_PRIVATE
+                                         | USER_MMAP_SHARED
                                          | USER_MMAP_ANONYMOUS
                                          | USER_MMAP_FIXED
                                          | USER_MMAP_FIXED_NOREPLACE
                                          | USER_MMAP_NO_EFFECT)) != 0
-            || (frame->r10 & USER_MMAP_PRIVATE) == 0
+            || ((frame->r10 & 3) != USER_MMAP_PRIVATE
+                && (frame->r10 & 3) != USER_MMAP_SHARED)
             /* As on Linux, an anonymous mapping ignores fd and offset:
                Wine's preloader passes fd -1 as a 32-bit int. */
             || (anonymous && (frame->rdx & USER_PROT_EXEC) != 0)
@@ -9004,7 +9251,10 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                 frame->rax = (uint64_t)(int64_t)-19;
                 return false;
             }
-            if (!mapped_file->readable) {
+            if (!mapped_file->readable
+                || ((frame->r10 & 3) == USER_MMAP_SHARED
+                    && (frame->rdx & USER_PROT_WRITE) != 0
+                    && !mapped_file->writable)) {
                 frame->rax = (uint64_t)(int64_t)-13;
                 return false;
             }
@@ -9093,6 +9343,45 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             mapping_flags = PAGING_USER | PAGING_NO_EXECUTE;
         }
         size_t mapped_pages = 0;
+        if ((frame->r10 & 3) == USER_MMAP_SHARED) {
+            size_t share = user_share_for(mapped_file);
+            uint64_t file_page = anonymous ? 0 : frame->r9 / PAGE_SIZE;
+            for (; share != USER_SHARES && mapped_pages < page_count;
+                 mapped_pages++) {
+                size_t entry;
+                uint64_t physical_page = user_shared_get(
+                    (uint8_t)share, file_page + mapped_pages,
+                    (frame->rdx & USER_PROT_WRITE) != 0, &entry);
+                if (physical_page == 0) {
+                    break;
+                }
+                uintptr_t virtual_address = USER_MMAP_BASE
+                    + (first_page + mapped_pages) * PAGE_SIZE;
+                if (mapping_flags != USER_MMAP_RESERVED
+                    && !paging_map_page(virtual_address, physical_page,
+                                        mapping_flags)) {
+                    (void)user_shared_put(entry);
+                    break;
+                }
+                user_mmap_set(process, first_page + mapped_pages,
+                              physical_page,
+                              mapping_flags | USER_MMAP_SHARED_PAGE
+                                  | ((uint64_t)entry << 32));
+            }
+            if (share != USER_SHARES) {
+                user_share_drop_if_empty((uint8_t)share);
+            }
+            if (mapped_pages != page_count) {
+                bool rolled_back = release_mmap_pages(process, first_page,
+                                                      mapped_pages);
+                user_mmap_trim(process, first_page, page_count);
+                frame->rax = rolled_back ? (uint64_t)(int64_t)-12
+                                         : (uint64_t)(int64_t)-5;
+                return false;
+            }
+            frame->rax = USER_MMAP_BASE + first_page * PAGE_SIZE;
+            return false;
+        }
         if (mapping_flags == USER_MMAP_RESERVED && mapped_file == NULL) {
             /* Anonymous PROT_NONE: reserved without memory, so large
                reservations (Wine's, MAP_NORESERVE) cost only entries. */
@@ -9276,7 +9565,8 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                 frame->rax = (uint64_t)(int64_t)-5;
                 return false;
             }
-            user_mmap_set(process, target + i, physical_page, page_flags);
+            user_mmap_set(process, target + i, physical_page,
+                          user_mmap_raw_flags(process, first + i));
             user_mmap_set(process, first + i, 0, 0);
         }
         if (target != first) {
@@ -9439,7 +9729,45 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                 frame->rax = (uint64_t)(int64_t)-12;
                 return false;
             }
-            user_mmap_set(process, i, physical_page, flags);
+            uint64_t share_bits = user_mmap_raw_flags(process, i)
+                & USER_MMAP_SHARE_BITS;
+            if (share_bits != 0 && (flags & PAGING_WRITABLE) != 0) {
+                user_shared_pages[USER_MMAP_SHARE_ENTRY(share_bits)].written
+                    = true;
+            }
+            user_mmap_set(process, i, physical_page, flags | share_bits);
+        }
+        frame->rax = 0;
+        return false;
+    }
+
+    /* msync: shared pages go back to their file now. */
+    if (number == 26) {
+        uintptr_t address = (uintptr_t)frame->rdi;
+        uint64_t length = frame->rsi;
+        const uint64_t area_end = USER_MMAP_BASE
+            + USER_MMAP_MAX_PAGES * PAGE_SIZE;
+        if ((address & (PAGE_SIZE - 1)) != 0 || (frame->rdx & ~7ull) != 0) {
+            frame->rax = (uint64_t)(int64_t)-22;
+            return false;
+        }
+        if (address < USER_MMAP_BASE || address >= area_end
+            || length > area_end - address) {
+            frame->rax = (uint64_t)(int64_t)-12;
+            return false;
+        }
+        size_t first = (address - USER_MMAP_BASE) / PAGE_SIZE;
+        size_t count = (size_t)((length + PAGE_SIZE - 1) / PAGE_SIZE);
+        for (size_t i = first; i < first + count; i++) {
+            if (!user_mmap_used(process, i)) {
+                frame->rax = (uint64_t)(int64_t)-12;
+                return false;
+            }
+            uint64_t raw = user_mmap_raw_flags(process, i);
+            if ((raw & USER_MMAP_SHARED_PAGE) != 0) {
+                user_shared_write_back(
+                    &user_shared_pages[USER_MMAP_SHARE_ENTRY(raw)]);
+            }
         }
         frame->rax = 0;
         return false;

@@ -68,11 +68,16 @@ succeeds. `prctl` (157) answers `PR_SET_NAME`/`PR_GET_NAME`, anonymous
 Gap 3 is closed too (2026-12-08): `AF_UNIX` stream sockets with
 `SCM_RIGHTS`, a private `/tmp` per confined program, owner-only modes
 for its own storage (Wine checks them), `fchdir`, `statfs` and
-`fstatfs`. Wine's client now connects to `wineserver` and stops at
-mapping the user shared data: `mmap(MAP_SHARED)` of the file
-wineserver hands over (gap 2). Later on the way: `symlink` (88) for
-`dosdevices`, which FAT cannot store, and `epoll` (Wine falls back to
-`poll` for now).
+`fstatfs`. Wine's client now connects to `wineserver`.
+
+Gap 2 is closed for Wine's use (2026-12-08): `MAP_SHARED` of a file
+shares pages among the mappings of one open file, which is how
+wineserver and its clients share the user shared data and the session
+memory; shared anonymous mappings work across `fork`. Wine now gets to
+starting `wineboot` and stops at `sigaction` (`SA_ONSTACK`) and
+`sigaltstack` (gap 5), `symlink` (88) for `dosdevices`, which FAT
+cannot store, `umask` (95) and `tgkill` (234). `epoll` can wait: Wine
+falls back to `poll`.
 
 Still open: which Wine release has the most complete Wayland driver.
 

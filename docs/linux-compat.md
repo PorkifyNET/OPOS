@@ -378,7 +378,14 @@ An address is a hint; `MAP_FIXED` maps at that address in the region,
 replacing what is there, and `MAP_FIXED_NOREPLACE` fails with `EEXIST`
 instead. `MAP_DENYWRITE`, `MAP_EXECUTABLE`, `MAP_NORESERVE`,
 `MAP_POPULATE`, `MAP_NONBLOCK` and `MAP_STACK` are accepted and have no
-effect. `MAP_SHARED`, demand paging, and writable-executable mappings are
+effect. `MAP_SHARED` maps of a file share one physical page per file page
+among all mappings of the same open file (the same descriptor, a dup, a
+fork, or one passed with `SCM_RIGHTS`); shared anonymous mappings are
+shared with `fork` children. Pages ever mapped writable go back to the
+file (up to its size) on `msync` and when their last mapping goes; the
+mapping keeps the file open until then. Separate `open` calls of one
+file do not share pages, and `read`/`write` see mapped changes only
+once written back. Demand paging and writable-executable mappings are
 not implemented. Anonymous `PROT_NONE` pages are reservations that cost
 no memory; `mprotect` gives each a zeroed page when it becomes usable,
 so musl can allocate guarded thread stacks and Wine can reserve large

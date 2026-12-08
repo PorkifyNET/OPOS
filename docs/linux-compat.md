@@ -145,8 +145,20 @@ then verifies `EPIPE` and resource reuse.
 `writev`, `close`, `fstat` (`S_IFSOCK`) and `fork` sharing work on socket
 descriptors. `SOCK_NONBLOCK`, `MSG_DONTWAIT`, `fcntl(F_SETFL, O_NONBLOCK)`
 and `ioctl(FIONBIO)` (what OpenTTD uses) give `EAGAIN`/`EINPROGRESS`;
-`MSG_PEEK`, IPv6, `AF_UNIX` and `socketpair` are not supported. Blocking calls poll the network card and wait one timer
+`MSG_PEEK` and IPv6 are not supported. Blocking calls poll the network card and wait one timer
 tick at a time, so a killed process leaves them with `EINTR`.
+
+`AF_UNIX` `SOCK_STREAM` sockets work with `socketpair`, `bind` to a path,
+`listen`, `connect` and `accept`, and pass descriptors with `SCM_RIGHTS`
+(a read stops at the end of the message that carries them, as on Linux).
+A connection is two kernel pipes. Bound names live in a kernel table, not
+on the disk (FAT has no socket files): `stat` reports them as sockets and
+`unlink` removes them. `shutdown` gives the peer end of file and
+`POLLRDHUP`; `POLLHUP` follows when both directions are done. Datagram
+and seqpacket sockets, abstract names and `SCM_CREDENTIALS` are not
+implemented. A confined program's `/tmp` is its own `<home>/tmp`, and
+`stat` reports its own storage as `0700`/`0600`. `fchdir`, `statfs` and
+`fstatfs` (fixed FAT sizes) work too.
 
 Limits are system-wide: 8 TCP connections, 4 listening ports with up to 8
 queued connections each, and 8 UDP sockets with 8 queued datagrams each.

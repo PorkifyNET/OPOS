@@ -63,8 +63,16 @@ until `mprotect` makes them usable, and `munmap` of unmapped pages
 succeeds. `prctl` (157) answers `PR_SET_NAME`/`PR_GET_NAME`, anonymous
 `mmap` ignores its fd, and `clone(CLONE_VM | CLONE_VFORK)` (musl's
 `posix_spawn`) runs as a fork. Wine now gets through the preloader and
-`ntdll` and starts `wineserver`, which stops at `mkdir /tmp/.wine-1000`
-(the sandbox gives no `/tmp`) and `sock_check_pollhup()`.
+`ntdll` and starts `wineserver`.
+
+Gap 3 is closed too (2026-12-08): `AF_UNIX` stream sockets with
+`SCM_RIGHTS`, a private `/tmp` per confined program, owner-only modes
+for its own storage (Wine checks them), `fchdir`, `statfs` and
+`fstatfs`. Wine's client now connects to `wineserver` and stops at
+mapping the user shared data: `mmap(MAP_SHARED)` of the file
+wineserver hands over (gap 2). Later on the way: `symlink` (88) for
+`dosdevices`, which FAT cannot store, and `epoll` (Wine falls back to
+`poll` for now).
 
 Still open: which Wine release has the most complete Wayland driver.
 

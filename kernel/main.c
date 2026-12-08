@@ -991,7 +991,12 @@ static bool paging_self_test(void) {
 
 void exception_handler(uint64_t vector, uint64_t error_code,
                        uint64_t instruction_pointer, uint64_t code_segment,
-                       void *exception_frame) {
+                       void *exception_frame, void *registers) {
+    if ((code_segment & 3) == 3
+        && user_exception_signal(vector, error_code, exception_frame,
+                                 registers)) {
+        return;
+    }
     if ((code_segment & 3) == 3 && user_exception_dispatch(vector, exception_frame)) {
         console_set_text_style(CONSOLE_TEXT_ERROR);
         console_write_string("OPOS: isolated user exception\nVECTOR 0x");

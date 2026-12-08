@@ -89,6 +89,10 @@ bool user_process_self_test(void);
 bool user_process_concurrent_self_test(void);
 bool user_process_input_wait_self_test(void);
 bool user_exception_dispatch(uint64_t vector, void *exception_frame);
+/* A CPU exception of a Linux program as its signal handler: true when
+   the exception frame and registers now enter the handler. */
+bool user_exception_signal(uint64_t vector, uint64_t error,
+                           void *exception_frame, void *registers);
 void user_syscall_dispatch(void *saved_registers);
 bool user_linux_syscall_dispatch(void *saved_registers);
 bool user_linux_signal_deliver(void *saved_registers);

@@ -163,17 +163,13 @@
 #define LINUX_SIGWINCH 28
 #define LINUX_SIG_IGN 1
 #define LINUX_SA_SIGINFO 0x00000004ULL
-/* SA_SIGINFO handlers get a siginfo_t (signal number, si_code SI_USER)
-   and a zeroed ucontext_t-sized area: OPOS's own frame, not a Linux
-   ucontext, restores the registers, so the context is not filled in. */
+#define LINUX_SA_ONSTACK 0x08000000ULL
 #define LINUX_SIGINFO_SIZE 128
-#define LINUX_UCONTEXT_SIZE 1024
 #define LINUX_SA_RESTORER 0x04000000ULL
 #define LINUX_SA_RESTART 0x10000000ULL
 #define LINUX_SA_NODEFER 0x40000000ULL
 #define LINUX_SA_RESETHAND 0x80000000ULL
 #define LINUX_SIGNAL_RED_ZONE_SIZE 128
-#define USER_SIGNAL_FRAME_MAGIC 0x4f504f535349474eULL
 #define LINUX_ARCH_SET_FS 0x1002
 #define LINUX_ARCH_GET_FS 0x1003
 #define LINUX_CLOCK_REALTIME 0
@@ -409,13 +405,6 @@ struct linux_signal_action {
     uint64_t mask;
 };
 
-struct user_signal_frame {
-    uint64_t magic;
-    struct linux_syscall_frame registers;
-    uintptr_t stack_pointer;
-    uint64_t signal_mask;
-    uint8_t fpu_state[SCHEDULER_FPU_STATE_SIZE] __attribute__((aligned(16)));
-};
 
 /* One page of the mmap area: its physical page and paging flags
    (USER_MMAP_RESERVED: not mapped, PROT_NONE). Both 0: free. Page 0 with
@@ -431,6 +420,7 @@ struct user_process {
     enum user_process_state state;
     uint64_t fault_status;
     bool faulted;
+    uint32_t file_mode_mask; /* umask */
     volatile bool kill_requested;
     /* exit_group with other threads alive: they end with this status. */
     volatile bool group_exit;
@@ -464,6 +454,11 @@ struct user_process {
     struct permission_identity identity;
 };
 
+/* An iretq frame, then rcx and r11 (interrupts.S reads these offsets). */
+struct user_full_return {
+    uint64_t rip, cs, rflags, rsp, ss, rcx, r11;
+};
+
 struct user_thread {
     bool active;
     uint64_t id;
@@ -475,7 +470,19 @@ struct user_thread {
     /* rt_sigsuspend: the mask to restore once a signal is handled. */
     bool suspend_restore;
     uint64_t suspend_mask;
+    /* sigaltstack; size 0: none. */
+    uintptr_t alt_stack;
+    size_t alt_stack_size;
+    /* This syscall returns with every register, through iretq. */
+    bool full_return;
+    struct user_full_return full;
 };
+
+static int64_t user_linux_signal_return(struct user_thread *thread,
+                                        struct linux_syscall_frame *frame);
+static int64_t user_linux_sigaltstack(struct user_thread *thread,
+                                      uintptr_t new_address,
+                                      uintptr_t old_address);
 
 struct user_thread_job {
     bool active;
@@ -7919,6 +7926,7 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                 const struct linux_signal_action *requested =
                     (const struct linux_signal_action *)action_address;
                 const uint64_t supported = LINUX_SA_RESTORER
+                    | LINUX_SA_ONSTACK
                     | LINUX_SA_RESTART | LINUX_SA_NODEFER
                     | LINUX_SA_RESETHAND | LINUX_SA_SIGINFO;
                 if ((requested->flags & ~supported) != 0
@@ -7942,34 +7950,35 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
 
     if (number == 15) {
         struct user_thread *thread = user_current_thread(process);
-        uintptr_t signal_frame_address = scheduler_linux_syscall_user_stack();
-        if (thread == NULL
-            || !paging_user_range_valid(signal_frame_address,
-                    sizeof(struct user_signal_frame), false, false)) {
-            frame->rax = (uint64_t)(int64_t)-14;
+        if (thread == NULL || user_linux_signal_return(thread, frame) != 0) {
+            frame->rax = 128 + 11; /* a bad frame ends it, as SIGSEGV */
             return true;
         }
-        const struct user_signal_frame *signal_frame =
-            (const struct user_signal_frame *)signal_frame_address;
-        if (signal_frame->magic != USER_SIGNAL_FRAME_MAGIC
-            || !paging_user_range_valid(
-                (uintptr_t)signal_frame->registers.instruction_pointer,
-                1, false, true)
-            || signal_frame->stack_pointer < USER_APP_MIN_ADDRESS) {
-            frame->rax = (uint64_t)(int64_t)-22;
-            return true;
-        }
-        struct user_signal_frame restored = *signal_frame;
-        *frame = restored.registers;
-        thread->signal_mask = restored.signal_mask;
-        scheduler_linux_syscall_set_user_stack(restored.stack_pointer);
-        scheduler_restore_current_fpu(restored.fpu_state);
         return false;
     }
 
-    if (number == 200) {
-        uint64_t thread_id = frame->rdi;
-        uint64_t signal_number = frame->rsi;
+    if (number == 131) {
+        struct user_thread *thread = user_current_thread(process);
+        frame->rax = (uint64_t)(thread == NULL ? -22
+            : user_linux_sigaltstack(thread, (uintptr_t)frame->rdi,
+                                     (uintptr_t)frame->rsi));
+        return false;
+    }
+
+    /* umask: kept and reported; FAT has no permission bits to apply. */
+    if (number == 95) {
+        frame->rax = process->file_mode_mask;
+        process->file_mode_mask = (uint32_t)frame->rdi & 0777;
+        return false;
+    }
+
+    if (number == 200 || number == 234) {
+        uint64_t thread_id = number == 234 ? frame->rsi : frame->rdi;
+        uint64_t signal_number = number == 234 ? frame->rdx : frame->rsi;
+        if (number == 234 && frame->rdi != process->id) {
+            frame->rax = (uint64_t)(int64_t)-3;
+            return false;
+        }
         struct user_thread *target = NULL;
         for (size_t i = 0; i < SCHEDULER_TASK_CAPACITY; i++) {
             if (user_threads[i].active && user_threads[i].process == process
@@ -9838,6 +9847,359 @@ bool user_linux_return_check(void *saved_registers, bool exiting) {
     return false;
 }
 
+/*
+ * Linux signal frames (struct rt_sigframe): the restorer's address, a
+ * ucontext_t with every register (uc_mcontext), the old mask and the
+ * alternate stack, then siginfo_t, and the FPU state (fxsave) the
+ * context points at. rt_sigreturn restores all of it, changes included
+ * (Wine edits contexts to turn faults into Windows exceptions), and
+ * returns through iretq, as sysret would lose rcx and r11.
+ */
+#define LINUX_UCONTEXT_FRAME_SIZE 304 /* to uc_sigmask (8 bytes) included */
+#define LINUX_UC_STACK 16
+#define LINUX_UC_GREGS 40
+#define LINUX_UC_FPREGS 224
+#define LINUX_UC_SIGMASK 296
+#define LINUX_FPSTATE_SIZE 512
+#define LINUX_SS_ONSTACK 1
+#define LINUX_SS_DISABLE 2
+#define LINUX_SS_AUTODISARM (1u << 31)
+#define LINUX_MINSIGSTKSZ 2048
+#define USER_USER_CODE_SELECTOR 0x43
+#define USER_USER_DATA_SELECTOR 0x3b
+
+/* In gregs order (REG_R8 ... REG_EFL). */
+struct user_register_set {
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, rflags;
+};
+
+/* What exception_common saves (struct exception_frame follows it). */
+struct user_interrupt_registers {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rcx, rax;
+};
+
+static bool user_on_alt_stack(const struct user_thread *thread,
+                              uintptr_t stack) {
+    return thread->alt_stack_size != 0 && stack >= thread->alt_stack
+        && stack - thread->alt_stack < thread->alt_stack_size;
+}
+
+/*
+ * Builds the frame for signal_number on the thread's stack (or its
+ * alternate one with SA_ONSTACK) from regs, and points regs at the
+ * handler. false when the frame does not fit: the caller then ends the
+ * process, as Linux does.
+ */
+static bool user_signal_setup(struct user_thread *thread,
+                              uint64_t signal_number,
+                              const struct linux_signal_action *action,
+                              struct user_register_set *regs,
+                              const uint8_t info[LINUX_SIGINFO_SIZE],
+                              uint64_t trap, uint64_t error, uint64_t cr2,
+                              uint64_t old_mask) {
+    bool on_alt = user_on_alt_stack(thread, regs->rsp);
+    uintptr_t top = regs->rsp - LINUX_SIGNAL_RED_ZONE_SIZE;
+    if ((action->flags & LINUX_SA_ONSTACK) != 0
+        && thread->alt_stack_size != 0 && !on_alt) {
+        top = thread->alt_stack + thread->alt_stack_size;
+    }
+    const size_t below = sizeof(uint64_t) + LINUX_UCONTEXT_FRAME_SIZE
+        + LINUX_SIGINFO_SIZE;
+    if (top < LINUX_FPSTATE_SIZE + below + 128 || top > USER_ADDRESS_LIMIT) {
+        return false;
+    }
+    uintptr_t fpstate = (top - LINUX_FPSTATE_SIZE) & ~(uintptr_t)63;
+    /* At the handler's first instruction rsp + 8 is 16-aligned. */
+    uintptr_t frame = ((fpstate - below) & ~(uintptr_t)15) - 8;
+    if (!paging_user_range_valid(frame, top - frame, true, false)) {
+        return false;
+    }
+    uintptr_t context = frame + sizeof(uint64_t);
+    uintptr_t info_address = context + LINUX_UCONTEXT_FRAME_SIZE;
+
+    static uint8_t fpu[SCHEDULER_FPU_STATE_SIZE] __attribute__((aligned(16)));
+    scheduler_save_current_fpu(fpu);
+    for (size_t i = 0; i < LINUX_FPSTATE_SIZE; i++) {
+        ((uint8_t *)fpstate)[i] = fpu[i];
+    }
+    for (size_t i = 0; i < below; i++) {
+        ((uint8_t *)frame)[i] = 0;
+    }
+    *(uint64_t *)frame = action->restorer;
+    *(uint64_t *)(context + LINUX_UC_STACK) = thread->alt_stack;
+    *(uint32_t *)(context + LINUX_UC_STACK + 8) =
+        thread->alt_stack_size == 0 ? LINUX_SS_DISABLE
+        : on_alt ? LINUX_SS_ONSTACK : 0;
+    *(uint64_t *)(context + LINUX_UC_STACK + 16) = thread->alt_stack_size;
+    uint64_t *gregs = (uint64_t *)(context + LINUX_UC_GREGS);
+    const uint64_t *values = (const uint64_t *)regs;
+    for (size_t i = 0; i < 18; i++) {
+        gregs[i] = values[i];
+    }
+    gregs[18] = USER_USER_CODE_SELECTOR
+        | (uint64_t)USER_USER_DATA_SELECTOR << 48; /* cs, gs, fs, ss */
+    gregs[19] = error;
+    gregs[20] = trap;
+    gregs[21] = old_mask;
+    gregs[22] = cr2;
+    *(uint64_t *)(context + LINUX_UC_FPREGS) = fpstate;
+    *(uint64_t *)(context + LINUX_UC_SIGMASK) = old_mask;
+    for (size_t i = 0; i < LINUX_SIGINFO_SIZE; i++) {
+        ((uint8_t *)info_address)[i] = info[i];
+    }
+
+    regs->rsp = frame;
+    regs->rip = action->handler;
+    regs->rdi = signal_number;
+    regs->rsi = info_address;
+    regs->rdx = context;
+    regs->rax = 0;
+    regs->rflags &= ~(uint64_t)0x10500; /* TF, DF, RF */
+    return true;
+}
+
+/* The handler's mask, and SA_RESETHAND. */
+static void user_signal_entered(struct user_process *process,
+                                struct user_thread *thread,
+                                uint64_t signal_index,
+                                const struct linux_signal_action *action) {
+    thread->signal_mask |= action->mask;
+    if ((action->flags & LINUX_SA_NODEFER) == 0) {
+        thread->signal_mask |= 1ULL << signal_index;
+    }
+    thread->signal_mask &= ~((1ULL << (LINUX_SIGKILL - 1))
+                             | (1ULL << (LINUX_SIGSTOP - 1)));
+    if ((action->flags & LINUX_SA_RESETHAND) != 0) {
+        process->signal_actions[signal_index] =
+            (struct linux_signal_action) {0};
+    }
+}
+
+/* A syscall's registers: rcx and r11 hold rip and rflags after it. */
+static void user_syscall_registers(const struct linux_syscall_frame *frame,
+                                   struct user_register_set *regs) {
+    *regs = (struct user_register_set) {
+        .r8 = frame->r8, .r9 = frame->r9, .r10 = frame->r10,
+        .r11 = frame->flags, .r12 = frame->r12, .r13 = frame->r13,
+        .r14 = frame->r14, .r15 = frame->r15, .rdi = frame->rdi,
+        .rsi = frame->rsi, .rbp = frame->rbp, .rbx = frame->rbx,
+        .rdx = frame->rdx, .rax = frame->rax,
+        .rcx = frame->instruction_pointer,
+        .rsp = scheduler_linux_syscall_user_stack(),
+        .rip = frame->instruction_pointer, .rflags = frame->flags,
+    };
+}
+
+/* Returns from the syscall into regs, all of them (through iretq). */
+static void user_syscall_set_registers(struct user_thread *thread,
+                                       struct linux_syscall_frame *frame,
+                                       const struct user_register_set *regs) {
+    frame->r8 = regs->r8;
+    frame->r9 = regs->r9;
+    frame->r10 = regs->r10;
+    frame->r12 = regs->r12;
+    frame->r13 = regs->r13;
+    frame->r14 = regs->r14;
+    frame->r15 = regs->r15;
+    frame->rdi = regs->rdi;
+    frame->rsi = regs->rsi;
+    frame->rbp = regs->rbp;
+    frame->rbx = regs->rbx;
+    frame->rdx = regs->rdx;
+    frame->rax = regs->rax;
+    frame->instruction_pointer = regs->rip;
+    frame->flags = regs->rflags;
+    scheduler_linux_syscall_set_user_stack(regs->rsp);
+    thread->full_return = true;
+    thread->full = (struct user_full_return) {
+        .rsp = regs->rsp,
+        .rcx = regs->rcx,
+        .r11 = regs->r11,
+    };
+}
+
+/* Called on the way out of every syscall: the iretq frame when this one
+   returns with all registers, else NULL (sysret). */
+void *user_linux_full_return_block(void *saved_registers) {
+    struct linux_syscall_frame *frame = saved_registers;
+    struct user_thread *thread =
+        user_current_thread(scheduler_current_context());
+    if (thread == NULL || !thread->full_return) {
+        return NULL;
+    }
+    thread->full_return = false;
+    thread->full.rip = frame->instruction_pointer;
+    thread->full.cs = USER_USER_CODE_SELECTOR;
+    thread->full.rflags = frame->flags;
+    thread->full.rsp = scheduler_linux_syscall_user_stack();
+    thread->full.ss = USER_USER_DATA_SELECTOR;
+    return &thread->full;
+}
+
+/* rt_sigreturn: the context the handler left at rsp. */
+static int64_t user_linux_signal_return(struct user_thread *thread,
+                                        struct linux_syscall_frame *frame) {
+    uintptr_t context = scheduler_linux_syscall_user_stack();
+    if (!paging_user_range_valid(context, LINUX_UCONTEXT_FRAME_SIZE, false,
+                                 false)) {
+        return -14;
+    }
+    struct user_register_set regs;
+    uint64_t *values = (uint64_t *)&regs;
+    const uint64_t *gregs = (const uint64_t *)(context + LINUX_UC_GREGS);
+    for (size_t i = 0; i < 18; i++) {
+        values[i] = gregs[i];
+    }
+    if (regs.rip >= USER_ADDRESS_LIMIT || regs.rsp >= USER_ADDRESS_LIMIT) {
+        return -14;
+    }
+    regs.rflags = (regs.rflags & USER_RFLAGS_ALLOWED) | USER_RFLAGS_FORCED;
+    uintptr_t fpstate = *(const uint64_t *)(context + LINUX_UC_FPREGS);
+    if (fpstate != 0) {
+        if (!paging_user_range_valid(fpstate, LINUX_FPSTATE_SIZE, false,
+                                     false)) {
+            return -14;
+        }
+        static uint8_t fpu[SCHEDULER_FPU_STATE_SIZE]
+            __attribute__((aligned(16)));
+        static uint8_t current[SCHEDULER_FPU_STATE_SIZE]
+            __attribute__((aligned(16)));
+        for (size_t i = 0; i < LINUX_FPSTATE_SIZE; i++) {
+            fpu[i] = ((const uint8_t *)fpstate)[i];
+        }
+        /* fxrstor faults on reserved MXCSR bits: keep only valid ones. */
+        scheduler_save_current_fpu(current);
+        uint32_t mask = *(uint32_t *)(current + 28);
+        *(uint32_t *)(fpu + 24) &= mask != 0 ? mask : 0xffbf;
+        *(uint32_t *)(fpu + 28) = *(uint32_t *)(current + 28);
+        scheduler_restore_current_fpu(fpu);
+    }
+    thread->signal_mask = *(const uint64_t *)(context + LINUX_UC_SIGMASK)
+        & ~((1ULL << (LINUX_SIGKILL - 1)) | (1ULL << (LINUX_SIGSTOP - 1)));
+    user_syscall_set_registers(thread, frame, &regs);
+    return 0;
+}
+
+/* sigaltstack */
+static int64_t user_linux_sigaltstack(struct user_thread *thread,
+                                      uintptr_t new_address,
+                                      uintptr_t old_address) {
+    bool on_alt = user_on_alt_stack(thread,
+                                    scheduler_linux_syscall_user_stack());
+    if (old_address != 0) {
+        if (!paging_user_range_valid(old_address, 24, true, false)) {
+            return -14;
+        }
+        *(uint64_t *)old_address = thread->alt_stack;
+        *(uint32_t *)(old_address + 8) = thread->alt_stack_size == 0
+            ? LINUX_SS_DISABLE : on_alt ? LINUX_SS_ONSTACK : 0;
+        *(uint32_t *)(old_address + 12) = 0;
+        *(uint64_t *)(old_address + 16) = thread->alt_stack_size;
+    }
+    if (new_address == 0) {
+        return 0;
+    }
+    if (!paging_user_range_valid(new_address, 24, false, false)) {
+        return -14;
+    }
+    uintptr_t stack = *(const uint64_t *)new_address;
+    uint32_t flags = *(const uint32_t *)(new_address + 8);
+    uint64_t size = *(const uint64_t *)(new_address + 16);
+    if (on_alt) {
+        return -1; /* EPERM */
+    }
+    if ((flags & LINUX_SS_DISABLE) != 0) {
+        thread->alt_stack = 0;
+        thread->alt_stack_size = 0;
+        return 0;
+    }
+    if ((flags & ~LINUX_SS_AUTODISARM) != 0) {
+        return -22;
+    }
+    if (size < LINUX_MINSIGSTKSZ) {
+        return -12;
+    }
+    if (stack >= USER_ADDRESS_LIMIT || size > USER_ADDRESS_LIMIT - stack) {
+        return -14;
+    }
+    thread->alt_stack = stack;
+    thread->alt_stack_size = (size_t)size;
+    return 0;
+}
+
+/*
+ * A CPU exception in a Linux program: the signal Linux sends for it,
+ * delivered to the program's handler. false when there is none (no
+ * handler, or the signal is blocked): the program ends, as before.
+ */
+bool user_exception_signal(uint64_t vector, uint64_t error,
+                           void *saved_frame, void *saved_registers) {
+    struct exception_frame *frame = saved_frame;
+    struct user_interrupt_registers *saved = saved_registers;
+    struct user_process *process = scheduler_current_context();
+    struct user_thread *thread = user_current_thread(process);
+    if (process == NULL || thread == NULL || frame == NULL || saved == NULL
+        || !process->elf_image || process->kill_requested) {
+        return false;
+    }
+    uint64_t signal_number = 0;
+    int32_t code = 0x80; /* SI_KERNEL */
+    uint64_t address = frame->instruction_pointer;
+    uint64_t cr2 = 0;
+    switch (vector) {
+    case 0: signal_number = 8; code = 1; break;          /* FPE_INTDIV */
+    case 1: signal_number = 5; code = 2; break;          /* TRAP_TRACE */
+    case 3: signal_number = 5; break;
+    case 4: case 5: case 13: signal_number = 11; address = 0; break;
+    case 6: signal_number = 4; code = 2; break;          /* ILL_ILLOPN */
+    case 12: signal_number = 7; address = 0; break;      /* SIGBUS */
+    case 14:
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        signal_number = 11;
+        code = (error & 1) != 0 ? 2 : 1;  /* SEGV_ACCERR, SEGV_MAPERR */
+        address = cr2;
+        break;
+    case 16: case 19: signal_number = 8; code = 0; break;
+    case 17: signal_number = 7; code = 1; break;         /* BUS_ADRALN */
+    default: return false;
+    }
+    uint64_t signal_index = signal_number - 1;
+    struct linux_signal_action action = process->signal_actions[signal_index];
+    if (action.handler <= LINUX_SIG_IGN
+        || (thread->signal_mask & (1ULL << signal_index)) != 0) {
+        return false;
+    }
+    struct user_register_set regs = {
+        .r8 = saved->r8, .r9 = saved->r9, .r10 = saved->r10,
+        .r11 = saved->r11, .r12 = saved->r12, .r13 = saved->r13,
+        .r14 = saved->r14, .r15 = saved->r15, .rdi = saved->rdi,
+        .rsi = saved->rsi, .rbp = saved->rbp, .rbx = saved->rbx,
+        .rdx = saved->rdx, .rax = saved->rax, .rcx = saved->rcx,
+        .rsp = frame->stack_pointer, .rip = frame->instruction_pointer,
+        .rflags = frame->flags,
+    };
+    uint8_t info[LINUX_SIGINFO_SIZE] = {0};
+    *(int32_t *)info = (int32_t)signal_number;
+    *(int32_t *)(info + 8) = code;
+    *(uint64_t *)(info + 16) = address;
+    uint64_t old_mask = thread->signal_mask;
+    if (!user_signal_setup(thread, signal_number, &action, &regs, info,
+                           vector, error, cr2, old_mask)) {
+        return false;
+    }
+    user_signal_entered(process, thread, signal_index, &action);
+    saved->rdi = regs.rdi;
+    saved->rsi = regs.rsi;
+    saved->rdx = regs.rdx;
+    saved->rax = regs.rax;
+    frame->instruction_pointer = regs.rip;
+    frame->stack_pointer = regs.rsp;
+    frame->flags = (regs.rflags & USER_RFLAGS_ALLOWED) | USER_RFLAGS_FORCED;
+    return true;
+}
+
 static bool user_signal_default_ignored(uint64_t signal_number) {
     return signal_number == LINUX_SIGCHLD || signal_number == LINUX_SIGCONT
         || signal_number == LINUX_SIGURG || signal_number == LINUX_SIGWINCH;
@@ -9887,64 +10249,26 @@ bool user_linux_signal_deliver(void *saved_registers) {
             return true;
         }
 
-        bool with_info = (action.flags & LINUX_SA_SIGINFO) != 0;
-        size_t info_size = with_info
-            ? LINUX_SIGINFO_SIZE + LINUX_UCONTEXT_SIZE : 0;
-        uintptr_t previous_stack = scheduler_linux_syscall_user_stack();
-        if (previous_stack < LINUX_SIGNAL_RED_ZONE_SIZE
-                + sizeof(struct user_signal_frame) + info_size
-                + sizeof(uint64_t)) {
+        uint8_t info[LINUX_SIGINFO_SIZE] = {0};
+        *(int32_t *)info = (int32_t)signal_number; /* si_code SI_USER */
+        uint64_t old_mask = thread->suspend_restore ? thread->suspend_mask
+                                                    : thread->signal_mask;
+        struct user_register_set regs;
+        user_syscall_registers(frame, &regs);
+        if (thread->full_return) {
+            /* rt_sigreturn just set them: a second signal keeps them. */
+            regs.rcx = thread->full.rcx;
+            regs.r11 = thread->full.r11;
+        }
+        if (!user_signal_setup(thread, signal_number, &action, &regs, info,
+                               0, 0, 0, old_mask)) {
             frame->rax = 128 + signal_number;
             return true;
         }
-        /* siginfo_t and the context area sit above OPOS's frame, which
-           rt_sigreturn finds right above the restorer's return address. */
-        uintptr_t info_address =
-            (previous_stack - LINUX_SIGNAL_RED_ZONE_SIZE - info_size)
-            & ~(uintptr_t)15;
-        uintptr_t signal_frame_address =
-            (info_address - sizeof(struct user_signal_frame))
-            & ~(uintptr_t)15;
-        uintptr_t handler_stack = signal_frame_address - sizeof(uint64_t);
-        if (!paging_user_range_valid(handler_stack,
-                info_address + info_size - handler_stack, true, false)) {
-            frame->rax = 128 + signal_number;
-            return true;
-        }
-        if (with_info) {
-            uint8_t *info = (uint8_t *)info_address;
-            for (size_t i = 0; i < info_size; i++) {
-                info[i] = 0;
-            }
-            *(int32_t *)info = (int32_t)signal_number; /* si_signo */
-        }
-
-        struct user_signal_frame *signal_frame =
-            (struct user_signal_frame *)signal_frame_address;
-        *signal_frame = (struct user_signal_frame) {
-            .magic = USER_SIGNAL_FRAME_MAGIC,
-            .registers = *frame,
-            .stack_pointer = previous_stack,
-            .signal_mask = thread->suspend_restore ? thread->suspend_mask
-                                                   : thread->signal_mask,
-        };
         thread->suspend_restore = false;
-        scheduler_save_current_fpu(signal_frame->fpu_state);
-        *(uintptr_t *)handler_stack = action.restorer;
-        thread->signal_mask |= action.mask;
-        if ((action.flags & LINUX_SA_NODEFER) == 0) {
-            thread->signal_mask |= signal_bit;
-        }
-        if ((action.flags & LINUX_SA_RESETHAND) != 0) {
-            process->signal_actions[signal_index] =
-                (struct linux_signal_action) {0};
-        }
-        frame->rdi = signal_number;
-        frame->rsi = with_info ? info_address : 0;
-        frame->rdx = with_info ? info_address + LINUX_SIGINFO_SIZE : 0;
-        frame->rax = 0;
-        frame->instruction_pointer = action.handler;
-        scheduler_linux_syscall_set_user_stack(handler_stack);
+        user_signal_entered(process, thread, signal_index, &action);
+        (void)signal_bit;
+        user_syscall_set_registers(thread, frame, &regs);
         return false;
     }
 }

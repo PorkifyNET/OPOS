@@ -74,10 +74,16 @@ Gap 2 is closed for Wine's use (2026-12-08): `MAP_SHARED` of a file
 shares pages among the mappings of one open file, which is how
 wineserver and its clients share the user shared data and the session
 memory; shared anonymous mappings work across `fork`. Wine now gets to
-starting `wineboot` and stops at `sigaction` (`SA_ONSTACK`) and
-`sigaltstack` (gap 5), `symlink` (88) for `dosdevices`, which FAT
-cannot store, `umask` (95) and `tgkill` (234). `epoll` can wait: Wine
-falls back to `poll`.
+starting `wineboot`.
+
+Gap 5 is closed (2026-12-08): real Linux signal frames (`ucontext_t`
+with every register and the FPU state), `rt_sigreturn` of changed
+contexts, CPU faults delivered as `SIGSEGV`, `SIGILL`, `SIGFPE`,
+`SIGTRAP` and `SIGBUS`, `SA_ONSTACK` with `sigaltstack`, `umask` and
+`tgkill`. Wine no longer reports signal errors; `cmd /c echo hello`
+still prints nothing within 5 minutes. Remaining missing calls:
+`symlink` (88) for `dosdevices`, which FAT cannot store, `epoll`
+(Wine falls back to `poll`) and `userfaultfd` (323, optional).
 
 Still open: which Wine release has the most complete Wayland driver.
 
@@ -101,9 +107,8 @@ From `docs/linux-compat.md` and `docs/linux-programs.md`:
    sockets, pipes and descriptors that wineserver hands out.
 5. **Signals with full context.** Wine turns `SIGSEGV`, `SIGILL`,
    `SIGTRAP` and `SIGFPE` into Windows exceptions. It reads and changes
-   the registers in `ucontext_t` and returns through `rt_sigreturn`.
-   OPOS delivers `SA_SIGINFO` but has not been tested with changed
-   contexts.
+   the registers in `ucontext_t` and returns through `rt_sigreturn`
+   (done: see above).
 6. **Segments.** Wine uses `ARCH_SET_GS` (OPOS has only
    `ARCH_SET_FS`) and runs 32-bit code with a 32-bit user code
    segment in the GDT, as Linux has.

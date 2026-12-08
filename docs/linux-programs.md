@@ -424,10 +424,21 @@ Kernel changes:
   `realpath("/proc/self/exe")` reads each part of the path as a link,
   and DOSBox Staging finds its `resources` folder that way.
 - **`SA_SIGINFO` (since the DOSBox package).** A handler installed with
-  `SA_SIGINFO` gets a `siginfo_t` with the signal number (`si_code` 0,
-  `SI_USER`) and a context pointer to a zeroed area; OPOS's own frame,
-  not a Linux `ucontext_t`, restores the registers on return. DOSBox
-  Staging's logger installs its crash handlers this way.
+  `SA_SIGINFO` gets a `siginfo_t` and a Linux `ucontext_t` (since the
+  Windows signals step): every register, the old mask, the alternate
+  stack and the FPU state (`fxsave`). `rt_sigreturn` restores the
+  context as the handler left it, changes included, and returns through
+  `iretq`, so `rcx` and `r11` come back too.
+- **CPU faults as signals (Windows signals step).** A fault in a program
+  with a handler for its signal enters the handler: page faults and
+  general protection give `SIGSEGV` (`si_addr` the faulting address for
+  page faults), invalid opcodes `SIGILL`, division errors `SIGFPE`,
+  breakpoints `SIGTRAP`, alignment checks `SIGBUS`. Without a handler,
+  or with the signal blocked, the program ends as before (128 + vector).
+- **`sigaltstack` (131), `SA_ONSTACK`, `umask` (95), `tgkill` (234).**
+  Each thread has its own alternate stack. `umask` is kept and reported;
+  FAT has no permission bits to apply it to. `tgkill` signals a thread of
+  the calling process.
 - **`membarrier` (324).** OPOS runs all threads on one CPU, so the
   barrier commands return at once. musl calls it in `dlopen`.
 - **Faults.** A user page fault also logs the faulting address.

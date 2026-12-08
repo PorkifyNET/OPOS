@@ -151,6 +151,14 @@ syscall_entry:
     movzbl %al, %ebx
     movq 120(%r12), %rdi
     call scheduler_linux_syscall_leave
+    /* After rt_sigreturn or a signal: every register, through iretq. */
+    xorl %r13d, %r13d
+    testl %ebx, %ebx
+    jnz 2f
+    movq %r12, %rdi
+    call user_linux_full_return_block
+    movq %rax, %r13
+2:
     movq %rbx, %rax
     movq %r12, %rsp
     testq %rax, %rax
@@ -161,6 +169,8 @@ syscall_entry:
     shrq $32, %rdx
     movl $0xc0000100, %ecx
     wrmsr
+    testq %r13, %r13
+    jnz linux_full_return
 
     popq %r15
     popq %r14
@@ -180,6 +190,31 @@ syscall_entry:
     movq %gs:0, %rsp
     swapgs
     sysretq
+
+/* %r13: struct user_full_return (rip, cs, rflags, rsp, ss, rcx, r11). */
+linux_full_return:
+    pushq 32(%r13)
+    pushq 24(%r13)
+    pushq 16(%r13)
+    pushq 8(%r13)
+    pushq 0(%r13)
+    movq 40(%r13), %rcx
+    movq 48(%r13), %r11
+    movq 0(%r12), %r15
+    movq 8(%r12), %r14
+    movq 16(%r12), %r13
+    movq 32(%r12), %rbp
+    movq 40(%r12), %rbx
+    movq 48(%r12), %r9
+    movq 56(%r12), %r8
+    movq 64(%r12), %r10
+    movq 72(%r12), %rdx
+    movq 80(%r12), %rsi
+    movq 88(%r12), %rdi
+    movq 96(%r12), %rax
+    movq 24(%r12), %r12
+    swapgs
+    iretq
 
 linux_syscall_exit:
     movq 96(%r12), %rax
@@ -277,16 +312,49 @@ irq_common:
 .type exception_common, @function
 exception_common:
     cld
+    /* Every register, so a Linux program's signal handler gets them and
+       may change them (struct user_interrupt_registers). */
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rbx
+    pushq %rbp
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
     movq %rsp, %r12
-    movq 0(%r12), %rdi
-    movq 8(%r12), %rsi
-    movq 16(%r12), %rdx
-    movq 24(%r12), %rcx
-    movq %r12, %r8
+    movq 120(%r12), %rdi
+    movq 128(%r12), %rsi
+    movq 136(%r12), %rdx
+    movq 144(%r12), %rcx
+    leaq 120(%r12), %r8
+    movq %r12, %r9
     andq $-16, %rsp
     call exception_handler
 
     movq %r12, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rbp
+    popq %rbx
+    popq %rdx
+    popq %rcx
+    popq %rax
     addq $16, %rsp
     iretq
 

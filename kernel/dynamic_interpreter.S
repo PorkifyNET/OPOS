@@ -26,9 +26,9 @@ _start:
     jne 1f
     leaq expected_pie_argument(%rip), %rbx
     movq $4, %rcx
-    movq $0x04000040, %r14
+    movabsq $0x555555554040, %r14
     movq $7, %r15
-    movq $0x04001000, %r13
+    movabsq $0x555555555000, %r13
     jmp .Lstack_common
 .Ldynamic_stack:
     leaq expected_argument(%rip), %rbx
@@ -67,7 +67,8 @@ _start:
     jne 1f
     cmpq $7, 72(%rbp)
     jne 1f
-    cmpq $0x10000000, 80(%rbp)
+    movabsq $0x7f0000000000, %r11
+    cmpq %r11, 80(%rbp)
     jne 1f
     cmpq $9, 88(%rbp)
     jne 1f
@@ -98,9 +99,11 @@ _start:
     movq 192(%rbp), %rax
     testq $15, %rax
     jne 1f
-    cmpq $0x7ffff000, %rax
+    movabsq $0x7ffffcfff000, %r11
+    cmpq %r11, %rax
     jb 1f
-    cmpq $0x7ffffff0, %rax
+    movabsq $0x7ffffcfffff0, %r11
+    cmpq %r11, %rax
     ja 1f
     movq 0(%rax), %rdx
     orq 8(%rax), %rdx
@@ -115,9 +118,11 @@ _start:
     cmpq $15, 216(%rbp)
     jne 1f
     movq 224(%rbp), %rax
-    cmpq $0x7ffff000, %rax
+    movabsq $0x7ffffcfff000, %r11
+    cmpq %r11, %rax
     jb 1f
-    cmpq $0x7ffffff9, %rax
+    movabsq $0x7ffffcfffff9, %r11
+    cmpq %r11, %rax
     ja 1f
     cmpl $0x5f363878, 0(%rax)
     jne 1f

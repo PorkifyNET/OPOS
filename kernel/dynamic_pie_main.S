@@ -48,7 +48,7 @@ opos_preempt_value:
 
 .section .rodata
 pie_message:
-    .ascii "OPOS: PIE main loaded at 0x04000000\n"
+    .ascii "OPOS: PIE main loaded at 0x555555554000\n"
 pie_message_end:
 dynamic_test_path:
     .asciz "/tests/dynamic-test"

@@ -88,9 +88,11 @@ _start:
     movq 200(%rsp), %rax
     testq $15, %rax
     jne 1f
-    cmpq $0x7ffff000, %rax
+    movabsq $0x7ffffcfff000, %rcx
+    cmpq %rcx, %rax
     jb 1f
-    cmpq $0x7ffffff0, %rax
+    movabsq $0x7ffffcfffff0, %rcx
+    cmpq %rcx, %rax
     ja 1f
     movq 0(%rax), %rbx
     orq 8(%rax), %rbx
@@ -103,9 +105,11 @@ _start:
     cmpq $15, 224(%rsp)
     jne 1f
     movq 232(%rsp), %rax
-    cmpq $0x7ffff000, %rax
+    movabsq $0x7ffffcfff000, %rcx
+    cmpq %rcx, %rax
     jb 1f
-    cmpq $0x7ffffff9, %rax
+    movabsq $0x7ffffcfffff9, %rcx
+    cmpq %rcx, %rax
     ja 1f
     cmpl $0x5f363878, 0(%rax)
     jne 1f
@@ -689,7 +693,8 @@ page_boundary_test:
     movq $-1, %r8
     xorq %r9, %r9
     syscall
-    cmpq $0x10000000, %rax
+    movabsq $0x7f0000000000, %rcx
+    cmpq %rcx, %rax
     jb 1f
     testq $4095, %rax
     jne 1f
@@ -793,12 +798,12 @@ page_boundary_test:
     movq %r13, %rdi
     movq $4096, %rsi
     syscall
-    cmpq $-22, %rax
+    testq %rax, %rax
     jne 1f
 
     movq $9, %rax
     xorq %rdi, %rdi
-    movq $(262144 * 4096 + 1), %rsi
+    movabsq $0x800000000000, %rsi
     movq $3, %rdx
     movq $0x22, %r10
     movq $-1, %r8
@@ -815,7 +820,8 @@ page_boundary_test:
     movq $-1, %r8
     xorq %r9, %r9
     syscall
-    cmpq $0x10000000, %rax
+    movabsq $0x7f0000000000, %rcx
+    cmpq %rcx, %rax
     jne 1f
     cmpq $0, (%rax)
     jne 1f

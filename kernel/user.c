@@ -23,9 +23,20 @@
 #include "vfs.h"
 
 #define PAGE_SIZE 4096
+/*
+ * The address space follows Linux's layout, so the low 4 GiB stay free
+ * for programs that place things there themselves (Wine puts Windows
+ * programs there, docs/windows-programs.md): PIE programs near
+ * 0x555555554000, the dynamic linker and mmap from USER_MMAP_DEFAULT up,
+ * and the stack near the top, below the range Wine reserves at
+ * 0x7ffffe000000. Static non-PIE programs keep their own address
+ * (usually 0x400000).
+ */
 #define USER_APP_MIN_ADDRESS 0x00400000ULL
-#define USER_PIE_BASE 0x04000000ULL
-#define USER_STACK_ADDRESS 0x7ffff000ULL
+#define USER_PIE_BASE 0x0000555555554000ULL
+#define USER_STACK_ADDRESS 0x00007ffffcfff000ULL
+/* Where the stack's top page was before; see the built-in programs. */
+#define USER_LEGACY_STACK_ADDRESS 0x7ffff000ULL
 #define USER_STACK_TOP (USER_STACK_ADDRESS + PAGE_SIZE)
 /* The main thread's stack: USER_STACK_PAGES pages ending at
    USER_STACK_TOP. The top page (at USER_STACK_ADDRESS) holds argv,
@@ -86,15 +97,24 @@
    auxiliary vector; a set that does not fit gives E2BIG. */
 #define USER_EXEC_VECTOR_MAX 64
 #define USER_EXEC_STRING_MAX 2048
-#define USER_MMAP_BASE 0x10000000ULL
 /*
- * The mmap area: 1 GiB of address space per program. Its page table is
- * kept in chunk pages, allocated only for the parts a program maps, so
- * the limit costs no kernel memory until a program uses it.
+ * The mmap area is all of user space from USER_MMAP_BASE (Linux's
+ * mmap_min_addr) to USER_ADDRESS_LIMIT, except the program's image,
+ * heap and stack (user_mmap_blocked). Its page table is kept in chunk
+ * pages, found through a three-level directory (user_mmap_slot); both
+ * are allocated only for the parts a program maps. Mappings without an
+ * address go from USER_MMAP_DEFAULT up, where the dynamic linker is
+ * loaded too.
  */
-#define USER_MMAP_MAX_PAGES 262144
+#define USER_MMAP_BASE 0x10000ULL
+#define USER_MMAP_DEFAULT 0x00007f0000000000ULL
+#define USER_MMAP_MAX_PAGES ((USER_ADDRESS_LIMIT - USER_MMAP_BASE) / PAGE_SIZE)
 #define USER_MMAP_CHUNK_PAGES (PAGE_SIZE / sizeof(struct user_mmap_entry))
-#define USER_MMAP_CHUNKS (USER_MMAP_MAX_PAGES / USER_MMAP_CHUNK_PAGES)
+#define USER_MMAP_CHUNKS (USER_MMAP_MAX_PAGES / USER_MMAP_CHUNK_PAGES + 1)
+/* Each directory level indexes 512 entries: 3 levels cover 2^27 chunks. */
+#define USER_MMAP_DIRECTORY_BITS 9
+#define USER_MMAP_DIRECTORY_ENTRIES (1u << USER_MMAP_DIRECTORY_BITS)
+#define USER_4GIB_PAGE ((0x100000000ULL - USER_MMAP_BASE) / PAGE_SIZE)
 #define USER_MMAP_ANONYMOUS 0x20
 #define USER_MMAP_PRIVATE 0x02
 #define USER_MMAP_FIXED 0x10
@@ -110,6 +130,7 @@
 #define USER_MMAP_RESERVED (1ULL << 62)
 #define USER_ADDRESS_LIMIT 0x00007ffffffff000ULL
 #define LINUX_CLONE_VM 0x00000100ULL
+#define LINUX_CLONE_VFORK 0x00004000ULL
 #define LINUX_CLONE_FS 0x00000200ULL
 #define LINUX_CLONE_FILES 0x00000400ULL
 #define LINUX_CLONE_SIGHAND 0x00000800ULL
@@ -366,8 +387,10 @@ struct user_signal_frame {
     uint8_t fpu_state[SCHEDULER_FPU_STATE_SIZE] __attribute__((aligned(16)));
 };
 
-/* One page of the mmap area: its physical page (0: free) and paging
-   flags (USER_MMAP_RESERVED: allocated, not mapped). */
+/* One page of the mmap area: its physical page and paging flags
+   (USER_MMAP_RESERVED: not mapped, PROT_NONE). Both 0: free. Page 0 with
+   USER_MMAP_RESERVED: reserved without memory (an anonymous PROT_NONE
+   mapping), which gets a zeroed page when mprotect makes it usable. */
 struct user_mmap_entry {
     uint64_t page;
     uint64_t flags;
@@ -392,9 +415,10 @@ struct user_process {
     uintptr_t heap_base;
     uint64_t heap_pages[USER_HEAP_MAX_PAGES];
     size_t heap_page_count;
-    /* Physical addresses of the mmap chunk pages (0: none yet). Read and
-       change entries with user_mmap_page/user_mmap_flags/user_mmap_set. */
-    uint64_t mmap_chunks[USER_MMAP_CHUNKS];
+    /* Physical address of the top mmap directory (0: none yet), whose
+       leaves hold the chunk pages. Read and change entries with
+       user_mmap_page/user_mmap_flags/user_mmap_set. */
+    uint64_t mmap_root;
     uint64_t address_space;
     struct user_image_segment image_segments[ELF_MAX_LOAD_SEGMENTS];
     size_t image_segment_count;
@@ -870,12 +894,76 @@ static bool restore_kernel_address_space(uint64_t kernel_address_space,
     return paging_address_space_destroy(process_address_space);
 }
 
+/* A zeroed page for an mmap directory or chunk, or 0. */
+static uint64_t user_mmap_zeroed_page(void) {
+    uint64_t physical = physical_page_alloc();
+    uint8_t *bytes = physical == 0 ? NULL : physical_page_to_hhdm(physical);
+    if (bytes == NULL) {
+        if (physical != 0) {
+            (void)physical_page_free(physical);
+        }
+        return 0;
+    }
+    for (size_t i = 0; i < PAGE_SIZE; i++) {
+        bytes[i] = 0;
+    }
+    return physical;
+}
+
+/*
+ * The directory slot that holds chunk CHUNK's page address, or NULL when
+ * a directory on the way is missing and CREATE is false (or memory ran
+ * out). The root and two more levels each index 512 entries.
+ */
+static uint64_t *user_mmap_slot(struct user_process *process, size_t chunk,
+                                bool create) {
+    uint64_t *slot = &process->mmap_root;
+    for (unsigned level = 3; level > 0; level--) {
+        if (*slot == 0) {
+            if (!create || (*slot = user_mmap_zeroed_page()) == 0) {
+                return NULL;
+            }
+        }
+        uint64_t *table = physical_page_to_hhdm(*slot);
+        slot = &table[(chunk >> ((level - 1) * USER_MMAP_DIRECTORY_BITS))
+                      & (USER_MMAP_DIRECTORY_ENTRIES - 1)];
+    }
+    return slot;
+}
+
 /* The entries of mmap chunk CHUNK, or NULL when it has none yet. */
 static struct user_mmap_entry *user_mmap_chunk(const struct user_process *process,
                                                size_t chunk) {
-    uint64_t physical = process->mmap_chunks[chunk];
-    return physical == 0 ? NULL
-                         : (struct user_mmap_entry *)physical_page_to_hhdm(physical);
+    if (chunk >= USER_MMAP_CHUNKS) {
+        return NULL;
+    }
+    /* Without CREATE nothing is changed. */
+    const uint64_t *slot = user_mmap_slot((struct user_process *)process,
+                                          chunk, false);
+    return slot == NULL || *slot == 0
+        ? NULL : (struct user_mmap_entry *)physical_page_to_hhdm(*slot);
+}
+
+/* The first chunk at or after CHUNK that has a page, or USER_MMAP_CHUNKS.
+   Missing directories are skipped whole. */
+static size_t user_mmap_next_chunk(const struct user_process *process,
+                                   size_t chunk) {
+    while (chunk < USER_MMAP_CHUNKS) {
+        uint64_t physical = process->mmap_root;
+        unsigned level = 3;
+        while (level > 0 && physical != 0) {
+            level--;
+            const uint64_t *table = physical_page_to_hhdm(physical);
+            physical = table[(chunk >> (level * USER_MMAP_DIRECTORY_BITS))
+                             & (USER_MMAP_DIRECTORY_ENTRIES - 1)];
+        }
+        if (physical != 0) {
+            return chunk;
+        }
+        size_t span = (size_t)1 << (level * USER_MMAP_DIRECTORY_BITS);
+        chunk = (chunk / span + 1) * span;
+    }
+    return USER_MMAP_CHUNKS;
 }
 
 static uint64_t user_mmap_page(const struct user_process *process, size_t index) {
@@ -890,6 +978,65 @@ static uint64_t user_mmap_flags(const struct user_process *process, size_t index
     return chunk == NULL ? 0 : chunk[index % USER_MMAP_CHUNK_PAGES].flags;
 }
 
+/* Whether the page is mapped or reserved (with or without memory). */
+static bool user_mmap_used(const struct user_process *process, size_t index) {
+    const struct user_mmap_entry *chunk =
+        user_mmap_chunk(process, index / USER_MMAP_CHUNK_PAGES);
+    return chunk != NULL && (chunk[index % USER_MMAP_CHUNK_PAGES].page != 0
+                             || chunk[index % USER_MMAP_CHUNK_PAGES].flags != 0);
+}
+
+/* The mmap index of ADDRESS, or 0 below the mmap area. */
+static size_t user_mmap_index(uintptr_t address) {
+    return address <= USER_MMAP_BASE ? 0
+        : (size_t)((address - USER_MMAP_BASE) / PAGE_SIZE);
+}
+
+/*
+ * The program's image segments, heap (up to its largest size) and stack
+ * lie in the mmap area's address range but are not mmap pages. Returns
+ * the first index of the first such range that ends after INDEX (and its
+ * end in *END), or USER_MMAP_MAX_PAGES.
+ */
+static size_t user_mmap_blocked(const struct user_process *process,
+                                size_t index, size_t *end) {
+    size_t best = USER_MMAP_MAX_PAGES;
+    size_t best_end = USER_MMAP_MAX_PAGES;
+    size_t ranges = process->image_segment_count + 2;
+    for (size_t r = 0; r < ranges; r++) {
+        uintptr_t low;
+        uintptr_t high;
+        if (r < process->image_segment_count) {
+            low = process->image_segments[r].base;
+            high = low + process->image_segments[r].page_count * PAGE_SIZE;
+        } else if (r == process->image_segment_count) {
+            low = process->heap_base;
+            high = low == 0 ? 0 : low + USER_HEAP_MAX_PAGES * PAGE_SIZE;
+        } else {
+            low = USER_STACK_BASE;
+            high = USER_STACK_TOP;
+        }
+        size_t first = user_mmap_index(low & ~(uintptr_t)(PAGE_SIZE - 1));
+        size_t last = user_mmap_index(high + PAGE_SIZE - 1);
+        if (high <= low || last <= index) {
+            continue;
+        }
+        if (first < best) {
+            best = first;
+            best_end = last;
+        }
+    }
+    *end = best_end;
+    return best;
+}
+
+/* Whether any page of [first, first + count) is blocked (see above). */
+static bool user_mmap_range_blocked(const struct user_process *process,
+                                    size_t first, size_t count) {
+    size_t end;
+    return user_mmap_blocked(process, first, &end) < first + count;
+}
+
 /*
  * Gives every page in [first, first + count) a chunk, so user_mmap_set
  * cannot fail there. False when out of memory; chunks it added stay and
@@ -902,21 +1049,13 @@ static bool user_mmap_prepare(struct user_process *process, size_t first,
     }
     for (size_t chunk = first / USER_MMAP_CHUNK_PAGES;
          chunk <= (first + count - 1) / USER_MMAP_CHUNK_PAGES; chunk++) {
-        if (process->mmap_chunks[chunk] != 0) {
-            continue;
-        }
-        uint64_t physical = physical_page_alloc();
-        uint8_t *bytes = physical == 0 ? NULL : physical_page_to_hhdm(physical);
-        if (bytes == NULL) {
-            if (physical != 0) {
-                (void)physical_page_free(physical);
-            }
+        uint64_t *slot = user_mmap_slot(process, chunk, true);
+        if (slot == NULL) {
             return false;
         }
-        for (size_t i = 0; i < PAGE_SIZE; i++) {
-            bytes[i] = 0;
+        if (*slot == 0 && (*slot = user_mmap_zeroed_page()) == 0) {
+            return false;
         }
-        process->mmap_chunks[chunk] = physical;
     }
     return true;
 }
@@ -932,52 +1071,109 @@ static void user_mmap_set(struct user_process *process, size_t index,
     }
 }
 
-/* Frees the chunks in [first, first + count) that hold no pages. */
+/* Frees the chunks in [first, first + count) that hold no pages. Their
+   directories stay until the process ends. */
 static void user_mmap_trim(struct user_process *process, size_t first,
                            size_t count) {
     if (count == 0) {
         return;
     }
-    for (size_t chunk = first / USER_MMAP_CHUNK_PAGES;
-         chunk <= (first + count - 1) / USER_MMAP_CHUNK_PAGES; chunk++) {
+    size_t last = (first + count - 1) / USER_MMAP_CHUNK_PAGES;
+    for (size_t chunk = user_mmap_next_chunk(process,
+                                             first / USER_MMAP_CHUNK_PAGES);
+         chunk <= last && chunk < USER_MMAP_CHUNKS;
+         chunk = user_mmap_next_chunk(process, chunk + 1)) {
         const struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
-        if (entries == NULL) {
-            continue;
-        }
         bool empty = true;
         for (size_t i = 0; empty && i < USER_MMAP_CHUNK_PAGES; i++) {
             empty = entries[i].page == 0 && entries[i].flags == 0;
         }
-        if (empty && physical_page_free(process->mmap_chunks[chunk])) {
-            process->mmap_chunks[chunk] = 0;
+        uint64_t *slot = user_mmap_slot(process, chunk, false);
+        if (empty && physical_page_free(*slot)) {
+            *slot = 0;
         }
     }
 }
 
+/* Frees the directory pages below PHYSICAL (a table LEVELS above the
+   chunks) and PHYSICAL itself; the chunk pages must be gone already. */
+static bool user_mmap_free_tables(uint64_t physical, unsigned levels) {
+    bool freed = true;
+    if (levels > 1) {
+        const uint64_t *table = physical_page_to_hhdm(physical);
+        for (size_t i = 0; i < USER_MMAP_DIRECTORY_ENTRIES; i++) {
+            if (table[i] != 0 && !user_mmap_free_tables(table[i], levels - 1)) {
+                freed = false;
+            }
+        }
+    }
+    return physical_page_free(physical) && freed;
+}
+
 /*
- * The first index of COUNT free pages in a row, or USER_MMAP_MAX_PAGES.
- * A chunk not allocated yet is free throughout.
+ * The first index of COUNT free, unblocked pages in a row within
+ * [low, high), or USER_MMAP_MAX_PAGES. Chunks not allocated yet are free
+ * throughout.
+ */
+static size_t user_mmap_find_free_in(const struct user_process *process,
+                                     size_t count, size_t low, size_t high) {
+    size_t run_start = low;
+    size_t index = low;
+    while (index < high && high - run_start >= count) {
+        size_t blocked_end;
+        size_t blocked = user_mmap_blocked(process, index, &blocked_end);
+        if (blocked <= index) {
+            index = blocked_end;
+            run_start = index;
+            continue;
+        }
+        size_t chunk = index / USER_MMAP_CHUNK_PAGES;
+        const struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
+        size_t stop;
+        if (entries == NULL) {
+            size_t next = user_mmap_next_chunk(process, chunk + 1);
+            stop = next >= USER_MMAP_CHUNKS ? USER_MMAP_MAX_PAGES
+                                            : next * USER_MMAP_CHUNK_PAGES;
+        } else if (entries[index % USER_MMAP_CHUNK_PAGES].page != 0
+                   || entries[index % USER_MMAP_CHUNK_PAGES].flags != 0) {
+            index++;
+            run_start = index;
+            continue;
+        } else {
+            stop = index + 1;
+        }
+        if (stop > blocked) {
+            stop = blocked;
+        }
+        if (stop > high) {
+            stop = high;
+        }
+        if (stop - run_start >= count) {
+            return run_start;
+        }
+        index = stop;
+    }
+    return USER_MMAP_MAX_PAGES;
+}
+
+/*
+ * Where a mapping without an address goes: from USER_MMAP_DEFAULT up,
+ * then above 4 GiB, and only then in the low 4 GiB, which programs like
+ * Wine use for themselves. USER_MMAP_MAX_PAGES when nothing fits.
  */
 static size_t user_mmap_find_free(const struct user_process *process,
                                   size_t count) {
-    size_t run = 0;
-    size_t index = 0;
-    while (index < USER_MMAP_MAX_PAGES) {
-        const struct user_mmap_entry *chunk =
-            user_mmap_chunk(process, index / USER_MMAP_CHUNK_PAGES);
-        if (chunk == NULL) {
-            size_t rest = USER_MMAP_CHUNK_PAGES - index % USER_MMAP_CHUNK_PAGES;
-            run += rest;
-            index += rest;
-        } else {
-            run = chunk[index % USER_MMAP_CHUNK_PAGES].page == 0 ? run + 1 : 0;
-            index++;
-        }
-        if (run >= count) {
-            return index - run;
-        }
+    size_t found = user_mmap_find_free_in(process, count,
+                                          user_mmap_index(USER_MMAP_DEFAULT),
+                                          USER_MMAP_MAX_PAGES);
+    if (found == USER_MMAP_MAX_PAGES) {
+        found = user_mmap_find_free_in(process, count, USER_4GIB_PAGE,
+                                       user_mmap_index(USER_MMAP_DEFAULT));
     }
-    return USER_MMAP_MAX_PAGES;
+    if (found == USER_MMAP_MAX_PAGES) {
+        found = user_mmap_find_free_in(process, count, 0, USER_4GIB_PAGE);
+    }
+    return found;
 }
 
 /* An interpreter (ld-musl) is loaded into the mmap area: chunks first. */
@@ -1015,14 +1211,24 @@ static bool release_mmap_pages(struct user_process *process, size_t first_page,
         return false;
     }
     bool released = true;
-    for (size_t i = first_page; i < first_page + page_count; i++) {
+    size_t end = first_page + page_count;
+    for (size_t i = first_page; i < end; i++) {
         if (user_mmap_chunk(process, i / USER_MMAP_CHUNK_PAGES) == NULL) {
-            /* Nothing mapped in the rest of this chunk. */
-            i |= USER_MMAP_CHUNK_PAGES - 1;
+            /* Nothing mapped until the next chunk that has a page. */
+            size_t next = user_mmap_next_chunk(process,
+                                               i / USER_MMAP_CHUNK_PAGES + 1);
+            if (next >= USER_MMAP_CHUNKS) {
+                break;
+            }
+            i = next * USER_MMAP_CHUNK_PAGES - 1;
             continue;
         }
         uint64_t physical_page = user_mmap_page(process, i);
         if (physical_page == 0) {
+            /* Reserved without memory, or free. */
+            if (user_mmap_flags(process, i) != 0) {
+                user_mmap_set(process, i, 0, 0);
+            }
             continue;
         }
         uintptr_t virtual_address = USER_MMAP_BASE + i * PAGE_SIZE;
@@ -1045,12 +1251,7 @@ static bool process_mmap_state_clean(const struct user_process *process) {
     if (process == NULL) {
         return false;
     }
-    for (size_t chunk = 0; chunk < USER_MMAP_CHUNKS; chunk++) {
-        if (process->mmap_chunks[chunk] != 0) {
-            return false;
-        }
-    }
-    return true;
+    return process->mmap_root == 0;
 }
 
 static bool process_resource_state_clean(const struct user_process *process) {
@@ -3229,11 +3430,10 @@ static uintptr_t user_prepare_exec_stack(
 static bool user_free_mmap_physical(struct user_process *process,
                                     bool keep_chunks) {
     bool released = true;
-    for (size_t chunk = 0; chunk < USER_MMAP_CHUNKS; chunk++) {
+    for (size_t chunk = user_mmap_next_chunk(process, 0);
+         chunk < USER_MMAP_CHUNKS;
+         chunk = user_mmap_next_chunk(process, chunk + 1)) {
         struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
-        if (entries == NULL) {
-            continue;
-        }
         for (size_t i = 0; i < USER_MMAP_CHUNK_PAGES; i++) {
             if (entries[i].page != 0 && !physical_page_free(entries[i].page)) {
                 released = false;
@@ -3241,11 +3441,18 @@ static bool user_free_mmap_physical(struct user_process *process,
             entries[i] = (struct user_mmap_entry) {0};
         }
         if (!keep_chunks) {
-            if (!physical_page_free(process->mmap_chunks[chunk])) {
+            uint64_t *slot = user_mmap_slot(process, chunk, false);
+            if (!physical_page_free(*slot)) {
                 released = false;
             }
-            process->mmap_chunks[chunk] = 0;
+            *slot = 0;
         }
+    }
+    if (!keep_chunks && process->mmap_root != 0) {
+        if (!user_mmap_free_tables(process->mmap_root, 3)) {
+            released = false;
+        }
+        process->mmap_root = 0;
     }
     return released;
 }
@@ -3318,7 +3525,9 @@ static bool user_map_cloned_process(struct user_process *process) {
             != process->heap_page_count) {
         return false;
     }
-    for (size_t chunk = 0; chunk < USER_MMAP_CHUNKS; chunk++) {
+    for (size_t chunk = user_mmap_next_chunk(process, 0);
+         chunk < USER_MMAP_CHUNKS;
+         chunk = user_mmap_next_chunk(process, chunk + 1)) {
         const struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
         for (size_t j = 0; entries != NULL && j < USER_MMAP_CHUNK_PAGES; j++) {
             size_t i = chunk * USER_MMAP_CHUNK_PAGES + j;
@@ -3496,14 +3705,18 @@ static int64_t user_linux_clone_thread(struct user_process *process,
     return (int64_t)thread_id;
 }
 
+/* CHILD_STACK: where the child's stack pointer starts (clone with a
+   stack), or 0 for the parent's. */
 static int64_t user_linux_fork(struct user_process *parent,
-                               const struct linux_syscall_frame *frame) {
+                               const struct linux_syscall_frame *frame,
+                               uintptr_t child_stack) {
     if (parent == NULL || frame == NULL || next_process_id == 0) {
         return -11;
     }
     /* The stack may be the initial page or mmap memory (the SDK's crt0
        moves it there); both are copied for the child. */
-    uintptr_t user_stack = scheduler_linux_syscall_user_stack();
+    uintptr_t user_stack = child_stack != 0
+        ? child_stack : scheduler_linux_syscall_user_stack();
     if (user_stack < USER_APP_MIN_ADDRESS + sizeof(uint64_t)
         || user_stack >= USER_ADDRESS_LIMIT
         || !paging_user_range_valid(user_stack - sizeof(uint64_t),
@@ -3572,11 +3785,10 @@ static int64_t user_linux_fork(struct user_process *parent,
         && user_clone_page_array(parent->heap_pages,
                                  parent->heap_page_count,
                                  child->heap_pages);
-    for (size_t chunk = 0; cloned && chunk < USER_MMAP_CHUNKS; chunk++) {
+    for (size_t chunk = user_mmap_next_chunk(parent, 0);
+         cloned && chunk < USER_MMAP_CHUNKS;
+         chunk = user_mmap_next_chunk(parent, chunk + 1)) {
         const struct user_mmap_entry *source = user_mmap_chunk(parent, chunk);
-        if (source == NULL) {
-            continue;
-        }
         size_t first = chunk * USER_MMAP_CHUNK_PAGES;
         cloned = user_mmap_prepare(child, first, USER_MMAP_CHUNK_PAGES);
         struct user_mmap_entry *destination = cloned
@@ -3695,7 +3907,7 @@ static int64_t user_linux_execve(struct user_process *process,
     if (!elf_inspect_user_image(exec_image, image_size,
                                 PAGE_SIZE, USER_PIE_BASE,
                                 USER_APP_MIN_ADDRESS,
-                                USER_MMAP_BASE, &plan)) {
+                                USER_MMAP_DEFAULT, &plan)) {
         return -8;
     }
     struct elf_load_plan interpreter_plan = {0};
@@ -3718,8 +3930,8 @@ static int64_t user_linux_execve(struct user_process *process,
         }
         if (!elf_inspect_user_interpreter(
                 interpreter_image, interpreter_size,
-                PAGE_SIZE, USER_MMAP_BASE, USER_MMAP_BASE,
-                USER_MMAP_BASE + USER_MMAP_MAX_PAGES * PAGE_SIZE,
+                PAGE_SIZE, USER_MMAP_DEFAULT, USER_MMAP_DEFAULT,
+                USER_STACK_BASE,
                 &interpreter_plan)) {
             return -8;
         }
@@ -3766,7 +3978,7 @@ static int64_t user_linux_execve(struct user_process *process,
     uintptr_t initial_stack = user_prepare_exec_stack(stack_buffers[USER_STACK_ARGUMENT_PAGE], &plan,
                                                        &vectors,
                                                        plan.has_interpreter
-                                                           ? USER_MMAP_BASE : 0,
+                                                           ? USER_MMAP_DEFAULT : 0,
                                                        path, path_length);
     if (initial_stack == 0) {
         release_user_pages(0, image_physical, plan.total_page_count, 0);
@@ -6432,11 +6644,28 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
     }
 
     if (number == 57) {
-        frame->rax = (uint64_t)user_linux_fork(process, frame);
+        frame->rax = (uint64_t)user_linux_fork(process, frame, 0);
         return false;
     }
 
     if (number == 56) {
+        /*
+         * clone without CLONE_THREAD makes a process. musl's posix_spawn
+         * uses CLONE_VM | CLONE_VFORK with its own stack: its child only
+         * reads the parent's memory and reports through a pipe until it
+         * calls execve, so a copy of the memory does the same. The parent
+         * is not held until then, which callers do not rely on.
+         */
+        if ((frame->rdi & LINUX_CLONE_THREAD) == 0) {
+            frame->rax = (frame->rdi & ~(uint64_t)(LINUX_CLONE_VM
+                                                   | LINUX_CLONE_VFORK
+                                                   | 0xff)) != 0
+                    || (frame->rdi & 0xff) != LINUX_SIGCHLD
+                ? (uint64_t)(int64_t)-22
+                : (uint64_t)user_linux_fork(process, frame,
+                                            (uintptr_t)frame->rsi);
+            return false;
+        }
         frame->rax = (uint64_t)user_linux_clone_thread(process, frame);
         return false;
     }
@@ -7609,6 +7838,30 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
         return false;
     }
 
+    /* prctl: PR_SET_NAME is accepted (the Task Manager keeps the file
+       name), PR_GET_NAME gives that name; other options are EINVAL. */
+    if (number == 157) {
+        if (frame->rdi == 15) {
+            frame->rax = 0;
+        } else if (frame->rdi == 16) {
+            if (!paging_user_range_valid((uintptr_t)frame->rsi, 16, true,
+                                         false)) {
+                frame->rax = (uint64_t)(int64_t)-14;
+            } else {
+                char *out = (char *)(uintptr_t)frame->rsi;
+                size_t i = 0;
+                for (; i < 15 && process->name[i] != '\0'; i++) {
+                    out[i] = process->name[i];
+                }
+                out[i] = '\0';
+                frame->rax = 0;
+            }
+        } else {
+            frame->rax = (uint64_t)(int64_t)-22;
+        }
+        return false;
+    }
+
     if (number == 158) {
         if (frame->rdi == LINUX_ARCH_SET_FS) {
             if (frame->rsi != 0
@@ -7639,11 +7892,10 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
         }
 
         uintptr_t requested_break = (uintptr_t)frame->rdi;
+        /* The heap's largest range is kept out of the mmap area
+           (user_mmap_blocked). */
         uintptr_t maximum_break = process->heap_base
             + USER_HEAP_MAX_PAGES * PAGE_SIZE;
-        if (maximum_break > USER_MMAP_BASE) {
-            maximum_break = USER_MMAP_BASE;
-        }
         if (requested_break == 0) {
             frame->rax = process->current_break;
             return false;
@@ -7735,8 +7987,9 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                                          | USER_MMAP_FIXED_NOREPLACE
                                          | USER_MMAP_NO_EFFECT)) != 0
             || (frame->r10 & USER_MMAP_PRIVATE) == 0
-            || (anonymous && ((frame->rdx & USER_PROT_EXEC) != 0
-                              || frame->r8 != UINT64_MAX || frame->r9 != 0))
+            /* As on Linux, an anonymous mapping ignores fd and offset:
+               Wine's preloader passes fd -1 as a 32-bit int. */
+            || (anonymous && (frame->rdx & USER_PROT_EXEC) != 0)
             || (!anonymous && (frame->r9 & (PAGE_SIZE - 1)) != 0)) {
             frame->rax = (uint64_t)(int64_t)-22;
             return false;
@@ -7795,9 +8048,22 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             }
             if (usable) {
                 size_t at = (wanted - USER_MMAP_BASE) / PAGE_SIZE;
+                /* The image, heap and stack are not replaced. */
+                if (user_mmap_range_blocked(process, at, page_count)) {
+                    if (fixed) {
+                        frame->rax = (uint64_t)(int64_t)(
+                            (frame->r10 & USER_MMAP_FIXED_NOREPLACE) != 0
+                                ? -17 : -12);
+                        return false;
+                    }
+                    usable = false;
+                }
+            }
+            if (usable) {
+                size_t at = (wanted - USER_MMAP_BASE) / PAGE_SIZE;
                 bool taken = false;
                 for (size_t i = at; !taken && i < at + page_count; i++) {
-                    taken = user_mmap_page(process, i) != 0;
+                    taken = user_mmap_used(process, i);
                 }
                 if (taken && (frame->r10 & USER_MMAP_FIXED_NOREPLACE) != 0) {
                     frame->rax = (uint64_t)(int64_t)-17;
@@ -7836,6 +8102,14 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             mapping_flags = PAGING_USER | PAGING_NO_EXECUTE;
         }
         size_t mapped_pages = 0;
+        if (mapping_flags == USER_MMAP_RESERVED && mapped_file == NULL) {
+            /* Anonymous PROT_NONE: reserved without memory, so large
+               reservations (Wine's, MAP_NORESERVE) cost only entries. */
+            for (; mapped_pages < page_count; mapped_pages++) {
+                user_mmap_set(process, first_page + mapped_pages, 0,
+                              USER_MMAP_RESERVED);
+            }
+        }
         for (; mapped_pages < page_count; mapped_pages++) {
             uint64_t physical_page = physical_page_alloc();
             if (physical_page == 0) {
@@ -7932,7 +8206,7 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
         size_t old_pages = (size_t)((old_size + PAGE_SIZE - 1) / PAGE_SIZE);
         size_t new_pages = (size_t)((new_size + PAGE_SIZE - 1) / PAGE_SIZE);
         for (size_t i = first; i < first + old_pages; i++) {
-            if (user_mmap_page(process, i) == 0) {
+            if (!user_mmap_used(process, i)) {
                 frame->rax = (uint64_t)(int64_t)-14;
                 return false;
             }
@@ -7944,10 +8218,12 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             return false;
         }
         uint64_t mapping_flags = user_mmap_flags(process, first + old_pages - 1);
-        bool in_place = first + new_pages <= USER_MMAP_MAX_PAGES;
+        bool in_place = first + new_pages <= USER_MMAP_MAX_PAGES
+            && !user_mmap_range_blocked(process, first + old_pages,
+                                        new_pages - old_pages);
         for (size_t i = first + old_pages; in_place && i < first + new_pages;
              i++) {
-            in_place = user_mmap_page(process, i) == 0;
+            in_place = !user_mmap_used(process, i);
         }
         size_t target = first;
         if (!in_place) {
@@ -8085,12 +8361,8 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             frame->rax = (uint64_t)(int64_t)-22;
             return false;
         }
-        for (size_t i = first_page; i < first_page + page_count; i++) {
-            if (user_mmap_page(process, i) == 0) {
-                frame->rax = (uint64_t)(int64_t)-22;
-                return false;
-            }
-        }
+        /* As on Linux, parts that are not mapped are skipped; the image,
+           heap and stack are not mmap pages and stay. */
         frame->rax = release_mmap_pages(process, first_page, page_count)
             ? 0 : (uint64_t)(int64_t)-5;
         return false;
@@ -8111,7 +8383,11 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             frame->rax = (uint64_t)(int64_t)-22;
             return false;
         }
-        if (frame->rdi < USER_MMAP_BASE) {
+        /* The image's segments lie in the mmap area's range but have no
+           mmap pages. */
+        if (frame->rdi < USER_MMAP_BASE
+            || (frame->rdi < USER_ADDRESS_LIMIT
+                && !user_mmap_used(process, user_mmap_index(frame->rdi)))) {
             frame->rax = (uint64_t)user_protect_image_pages(
                 process, (uintptr_t)frame->rdi, frame->rsi, frame->rdx);
             return false;
@@ -8132,7 +8408,7 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             return false;
         }
         for (size_t i = first_page; i < first_page + page_count; i++) {
-            if (user_mmap_page(process, i) == 0) {
+            if (!user_mmap_used(process, i)) {
                 frame->rax = (uint64_t)(int64_t)-12;
                 return false;
             }
@@ -8152,6 +8428,14 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             bool changed;
             uint64_t page_flags = user_mmap_flags(process, i);
             uint64_t physical_page = user_mmap_page(process, i);
+            if (physical_page == 0 && flags != USER_MMAP_RESERVED) {
+                /* Reserved without memory: a zeroed page now. */
+                physical_page = user_mmap_zeroed_page();
+                if (physical_page == 0) {
+                    frame->rax = (uint64_t)(int64_t)-12;
+                    return false;
+                }
+            }
             if (flags == USER_MMAP_RESERVED) {
                 changed = page_flags == USER_MMAP_RESERVED
                     || paging_unmap_page(address, NULL);
@@ -8405,6 +8689,10 @@ static bool user_finish_process(struct user_process *process, uint64_t status,
         process->heap_page_count = 0;
     }
     bool mmap_freed = release_mmap_pages(process, 0, USER_MMAP_MAX_PAGES);
+    /* The mmap directories (and any chunk left) go too. */
+    if (mmap_freed) {
+        mmap_freed = user_free_mmap_physical(process, false);
+    }
     bool address_space_freed = restore_kernel_address_space(
         kernel_address_space, process->address_space);
     if (address_space_freed) {
@@ -8608,7 +8896,7 @@ static bool user_process_run_image(enum user_program program,
         program_size = elf_image_size;
         if (!elf_inspect_user_image(program_start, program_size, PAGE_SIZE,
                                     USER_PIE_BASE, USER_APP_MIN_ADDRESS,
-                                    USER_MMAP_BASE, &elf_plan)) {
+                                    USER_MMAP_DEFAULT, &elf_plan)) {
             return false;
         }
         entry_point = elf_plan.entry_point;
@@ -8621,8 +8909,8 @@ static bool user_process_run_image(enum user_program program,
                                 &interpreter_image, &interpreter_size) != 0
                 || !elf_inspect_user_interpreter(
                     interpreter_image, interpreter_size,
-                    PAGE_SIZE, USER_MMAP_BASE, USER_MMAP_BASE,
-                    USER_MMAP_BASE + USER_MMAP_MAX_PAGES * PAGE_SIZE,
+                    PAGE_SIZE, USER_MMAP_DEFAULT, USER_MMAP_DEFAULT,
+                    USER_STACK_BASE,
                     &interpreter_plan)) {
                 return false;
             }
@@ -8803,6 +9091,18 @@ static bool user_process_run_image(enum user_program program,
         return false;
     }
 
+    /* The kernel's built-in test programs (kernel/user.S, not ELF) use
+       fixed addresses in the stack's top page from before the stack
+       moved up; that page is also mapped where it was. They never fork
+       or exec, and the mapping goes with their address space. */
+    if (!is_elf_image
+        && !paging_map_page(USER_LEGACY_STACK_ADDRESS,
+                            stack_physical[USER_STACK_ARGUMENT_PAGE],
+                            PAGING_USER | PAGING_WRITABLE
+                                | PAGING_NO_EXECUTE)) {
+        console_write_string("OPOS: built-in program stack alias failed\n");
+    }
+
     uintptr_t initial_stack = USER_STACK_TOP;
     if (is_elf_image) {
         /* argv[0] is the executable path; an interpreter also gets
@@ -8815,7 +9115,7 @@ static bool user_process_run_image(enum user_program program,
                 /* Kernel-shell self-tests check an empty environment. */
                 identity != NULL)
             ? user_prepare_exec_stack(stack_buffers[USER_STACK_ARGUMENT_PAGE], &elf_plan, vectors,
-                                      USER_MMAP_BASE, NULL, 0)
+                                      USER_MMAP_DEFAULT, NULL, 0)
             : 0;
     }
     if (initial_stack != 0
@@ -9200,7 +9500,9 @@ size_t user_process_list(struct user_process_info *list, size_t capacity) {
         for (size_t j = 0; j < sizeof(info->name); j++) {
             info->name[j] = process->name[j];
         }
-        for (size_t chunk = 0; chunk < USER_MMAP_CHUNKS; chunk++) {
+        for (size_t chunk = user_mmap_next_chunk(process, 0);
+             chunk < USER_MMAP_CHUNKS;
+             chunk = user_mmap_next_chunk(process, chunk + 1)) {
             const struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
             for (size_t j = 0; entries != NULL && j < USER_MMAP_CHUNK_PAGES; j++) {
                 if (entries[j].page != 0 && entries[j].page != USER_MMAP_RESERVED) {

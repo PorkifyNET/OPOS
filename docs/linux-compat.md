@@ -189,10 +189,10 @@ An `ET_EXEC` image may name an interpreter through one validated `PT_INTERP`:
 the regression interpreter `/lib/opos-ld.so`, or musl's dynamic linker
 `/lib/ld-musl-x86_64.so.1` for real dynamically linked musl programs
 (docs/linux-programs.md, step 6).
-Main `ET_DYN` PIE images are loaded at the fixed bias `0x04000000`; dynamically
+Main `ET_DYN` PIE images are loaded at the fixed bias `0x555555554000`; dynamically
 linked PIEs provide `PT_PHDR` so the interpreter can derive that bias from
 `AT_PHDR`. ASLR and randomized PIE placement are not implemented.
-The kernel loads that `ET_DYN` interpreter at `0x10000000`, adds `AT_BASE`, and
+The kernel loads that `ET_DYN` interpreter at `0x7f0000000000`, adds `AT_BASE`, and
 starts at the interpreter entry while `AT_ENTRY` continues to identify the main
 program. The interpreter regression validates the argument/environment layout
 and auxiliary vector, initialized data and BSS, then recursively walks and
@@ -354,8 +354,11 @@ also uses `brk` (12) to allocate,
 verify zeroed pages, write across the heap, shrink back, and check the heap
 limit; the heap is capped at 8192 pages (32 MiB). Linux `mmap` (9), `mprotect` (10), and
 `munmap` (11) support private anonymous mappings and eager private copies of
-regular files in a bounded 262144-page (1 GiB) region, whose page table
-is kept in chunk pages allocated as the program maps; `mremap` (25) shrinks,
+regular files anywhere from `0x10000` up to `0x7ffffffff000` outside the
+program image, its heap and its stack (the 4 KiB stack page is at
+`0x7ffffcfff000`). The page table is a three-level directory of chunk
+pages allocated as the program maps. Mappings without an address start
+at `0x7f0000000000`, then above 4 GiB, then below; `mremap` (25) shrinks,
 grows in place, or moves pages without copying (`MREMAP_MAYMOVE`). File offsets must be page-aligned;
 bytes beyond EOF are zero-filled. Read-only, writable/non-executable, and
 executable/read-only file mappings are supported without writeback or sharing.
@@ -364,8 +367,10 @@ replacing what is there, and `MAP_FIXED_NOREPLACE` fails with `EEXIST`
 instead. `MAP_DENYWRITE`, `MAP_EXECUTABLE`, `MAP_NORESERVE`,
 `MAP_POPULATE`, `MAP_NONBLOCK` and `MAP_STACK` are accepted and have no
 effect. `MAP_SHARED`, demand paging, and writable-executable mappings are
-not implemented. `PROT_NONE` reserves physically backed but user-inaccessible
-pages so musl can allocate guarded thread stacks. `mprotect` works on
+not implemented. Anonymous `PROT_NONE` pages are reservations that cost
+no memory; `mprotect` gives each a zeroed page when it becomes usable,
+so musl can allocate guarded thread stacks and Wine can reserve large
+ranges. `munmap` of unmapped pages succeeds, as on Linux. `mprotect` works on
 those mappings, and on the main program's loaded segments, where a page
 may only drop write or execute permission or get back its segment's own
 (RELRO). It rejects write-plus-execute, and supports inaccessible, readable,
@@ -410,7 +415,7 @@ non-executable data (including zero-filled BSS), each limited to 16 pages.
 Such an image may additionally contain one absolute-path `PT_INTERP`; its
 interpreter must be an `ET_DYN` image with the same two-segment W^X layout and
 no nested interpreter. Interpreter pages occupy the mmap arena at the fixed
-`0x10000000` bias.
+`0x7f0000000000` bias.
 Segment addresses and the entry point come from the ELF headers; the test image
 is deliberately linked away from OPOS's built-in program address. Its test
 crosses a page boundary in both segments. It does not yet load general ELF

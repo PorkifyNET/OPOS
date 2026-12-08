@@ -172,6 +172,8 @@
 #define LINUX_SIGNAL_RED_ZONE_SIZE 128
 #define LINUX_ARCH_SET_FS 0x1002
 #define LINUX_ARCH_GET_FS 0x1003
+#define LINUX_ARCH_SET_GS 0x1001
+#define LINUX_ARCH_GET_GS 0x1004
 #define LINUX_CLOCK_REALTIME 0
 #define LINUX_CLOCK_MONOTONIC 1
 #define LINUX_UTS_FIELD_SIZE 65
@@ -493,6 +495,7 @@ struct user_thread_job {
     uintptr_t clear_child_tid;
     uintptr_t robust_list;
     uint64_t signal_mask;
+    uint64_t gs_base;
     struct linux_syscall_frame frame;
 };
 
@@ -521,6 +524,7 @@ struct user_child_job {
     uintptr_t fork_stack_pointer;
     struct linux_syscall_frame fork_frame;
     uint64_t fork_signal_mask;
+    uint64_t fork_gs_base;
     size_t cwd_length;
     char cwd[USER_FILE_PATH_CAPACITY];
     struct permission_identity identity;
@@ -4087,6 +4091,7 @@ static int64_t user_linux_clone_thread(struct user_process *process,
         .clear_child_tid = (frame->rdi & LINUX_CLONE_CHILD_CLEARTID) != 0
             ? child_tid : 0,
         .signal_mask = parent->signal_mask,
+        .gs_base = scheduler_user_gs_base(),
         .frame = *frame,
     };
     job->frame.rax = 0;
@@ -4241,6 +4246,7 @@ static int64_t user_linux_fork(struct user_process *parent,
         .fork_stack_pointer = user_stack,
         .fork_frame = *frame,
         .fork_signal_mask = user_current_thread(parent)->signal_mask,
+        .fork_gs_base = scheduler_user_gs_base(),
         .state = USER_CHILD_RUNNING,
         .started = true,
     };
@@ -4533,6 +4539,12 @@ static int64_t user_linux_execve(struct user_process *process,
         .flags = 0x202,
         .fs_base = 0,
     };
+    scheduler_set_user_gs_base(0);
+    struct user_thread *exec_thread = user_current_thread(process);
+    if (exec_thread != NULL) {
+        exec_thread->alt_stack = 0;
+        exec_thread->alt_stack_size = 0;
+    }
     scheduler_reset_fpu_state();
     scheduler_linux_syscall_set_user_stack(initial_stack);
     return 0;
@@ -9124,6 +9136,22 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             }
             *(uint64_t *)(uintptr_t)frame->rsi = frame->fs_base;
             frame->rax = 0;
+        } else if (frame->rdi == LINUX_ARCH_SET_GS) {
+            /* Wine keeps each thread's TEB there. */
+            if (frame->rsi >= USER_ADDRESS_LIMIT) {
+                frame->rax = (uint64_t)(int64_t)-1; /* EPERM, as Linux */
+                return false;
+            }
+            scheduler_set_user_gs_base(frame->rsi);
+            frame->rax = 0;
+        } else if (frame->rdi == LINUX_ARCH_GET_GS) {
+            if (!paging_user_range_valid((uintptr_t)frame->rsi,
+                                         sizeof(uint64_t), true, false)) {
+                frame->rax = (uint64_t)(int64_t)-14;
+                return false;
+            }
+            *(uint64_t *)(uintptr_t)frame->rsi = scheduler_user_gs_base();
+            frame->rax = 0;
         } else {
             frame->rax = (uint64_t)(int64_t)-22;
         }
@@ -10821,6 +10849,7 @@ static bool user_process_run_image(enum user_program program,
     };
     scheduler_set_current_context(process);
     scheduler_set_user_fs_base(0);
+    scheduler_set_user_gs_base(0);
     scheduler_reset_fpu_state();
     uint64_t status = user_enter(entry_point, initial_stack);
     return user_finish_process(process, status, kernel_address_space,
@@ -11216,6 +11245,7 @@ static void user_child_worker(void *argument) {
             };
             scheduler_set_current_context(process);
             scheduler_set_user_fs_base(job->fork_frame.fs_base);
+            scheduler_set_user_gs_base(job->fork_gs_base);
             uint64_t status = user_linux_resume(&job->fork_frame,
                                                  job->fork_stack_pointer);
             started = user_finish_process(process, status,
@@ -11280,6 +11310,7 @@ static void user_thread_worker(void *argument) {
         };
         scheduler_set_current_context(job->process);
         scheduler_set_user_fs_base(job->frame.fs_base);
+        scheduler_set_user_gs_base(job->gs_base);
         (void)user_linux_resume(&job->frame, job->stack_pointer);
     }
 

@@ -92,8 +92,10 @@ calls support `CLOCK_MONOTONIC` only and derive time from the 100 Hz PIT;
 `nanosleep` rounds positive durations up to PIT ticks and sleeps a tick at a
 time, letting other tasks run; a signal ends it with `EINTR` and writes the
 time left. Realtime clock IDs and actual wall-clock time are not available. `arch_prctl`
-currently supports `ARCH_SET_FS` and `ARCH_GET_FS` only, with nonzero FS bases
-required to refer to a mapped user address.
+supports `ARCH_SET_FS` and `ARCH_GET_FS`, with nonzero FS bases required to
+refer to a mapped user address, and `ARCH_SET_GS` and `ARCH_GET_GS`: each
+thread keeps its own GS base across task switches; threads and `fork`
+children inherit it and `execve` clears it.
 
 ## Scheduler, processes and descriptors
 

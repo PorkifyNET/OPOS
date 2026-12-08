@@ -16,6 +16,8 @@
    woke up, so tasks waking every tick cannot starve it (100 ms). */
 #define SCHEDULER_STARVE_TICKS 10
 #define IA32_FS_BASE_MSR 0xc0000100u
+#define IA32_GS_BASE_MSR 0xc0000101u
+#define IA32_KERNEL_GS_BASE_MSR 0xc0000102u
 #define CR0_MONITOR_COPROCESSOR (1ULL << 1)
 #define CR0_EMULATION (1ULL << 2)
 #define CR0_TASK_SWITCHED (1ULL << 3)
@@ -82,6 +84,10 @@ struct scheduler_task {
     uint64_t run_ticks;
     bool kernel_gs_active;
     uint64_t user_fs_base;
+    /* ARCH_SET_GS. Outside a Linux syscall it is in IA32_GS_BASE (the
+       kernel does not use %gs there); inside, swapgs moved it to
+       IA32_KERNEL_GS_BASE. */
+    uint64_t user_gs_base;
     uint8_t fpu_state[FPU_STATE_SIZE] __attribute__((aligned(16)));
     uint8_t stack[SCHEDULER_STACK_SIZE] __attribute__((aligned(16)));
     uint8_t interrupt_stack[SCHEDULER_INTERRUPT_STACK_SIZE] __attribute__((aligned(16)));
@@ -146,6 +152,16 @@ static uint64_t scheduler_read_fs_base(void) {
     __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high)
                       : "c"(IA32_FS_BASE_MSR));
     return ((uint64_t)high << 32) | low;
+}
+
+static uint32_t scheduler_user_gs_msr(const struct scheduler_task *task) {
+    return task->kernel_gs_active ? IA32_KERNEL_GS_BASE_MSR
+                                  : IA32_GS_BASE_MSR;
+}
+
+static void scheduler_write_msr(uint32_t msr, uint64_t value) {
+    __asm__ volatile ("wrmsr" : : "a"((uint32_t)value),
+                      "d"((uint32_t)(value >> 32)), "c"(msr));
 }
 
 static void scheduler_write_fs_base(uint64_t fs_base) {
@@ -310,6 +326,8 @@ static void *scheduler_switch(void *interrupt_frame) {
         if (swap_kernel_gs) {
             __asm__ volatile ("swapgs" : : : "memory");
         }
+        scheduler_write_msr(scheduler_user_gs_msr(&tasks[candidate]),
+                            tasks[candidate].user_gs_base);
         return tasks[candidate].frame;
     }
 
@@ -372,6 +390,7 @@ bool scheduler_spawn(scheduler_task_entry entry, void *argument,
     task->run_ticks = 0;
     task->kernel_gs_active = false;
     task->user_fs_base = 0;
+    task->user_gs_base = 0;
     scheduler_save_fpu(tasks[current_task].fpu_state);
     scheduler_copy_fpu(task->fpu_state, tasks[current_task].fpu_state);
     task->state = SCHEDULER_TASK_RUNNABLE;
@@ -475,6 +494,16 @@ uintptr_t scheduler_linux_syscall_user_stack(void) {
 
 void scheduler_set_user_fs_base(uint64_t fs_base) {
     tasks[current_task].user_fs_base = fs_base;
+}
+
+void scheduler_set_user_gs_base(uint64_t gs_base) {
+    tasks[current_task].user_gs_base = gs_base;
+    scheduler_write_msr(scheduler_user_gs_msr(&tasks[current_task]),
+                        gs_base);
+}
+
+uint64_t scheduler_user_gs_base(void) {
+    return tasks[current_task].user_gs_base;
 }
 
 void scheduler_reset_fpu_state(void) {

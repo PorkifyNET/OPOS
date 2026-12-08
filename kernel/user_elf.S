@@ -322,7 +322,7 @@ page_boundary_test:
     movq $0x1004, %rdi
     xorq %rsi, %rsi
     syscall
-    cmpq $-22, %rax
+    cmpq $-14, %rax
     jne 1f
 
     movq $228, %rax

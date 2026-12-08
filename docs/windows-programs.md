@@ -80,10 +80,16 @@ Gap 5 is closed (2026-12-08): real Linux signal frames (`ucontext_t`
 with every register and the FPU state), `rt_sigreturn` of changed
 contexts, CPU faults delivered as `SIGSEGV`, `SIGILL`, `SIGFPE`,
 `SIGTRAP` and `SIGBUS`, `SA_ONSTACK` with `sigaltstack`, `umask` and
-`tgkill`. Wine no longer reports signal errors; `cmd /c echo hello`
-still prints nothing within 5 minutes. Remaining missing calls:
-`symlink` (88) for `dosdevices`, which FAT cannot store, `epoll`
-(Wine falls back to `poll`) and `userfaultfd` (323, optional).
+`tgkill`. Wine no longer reports signal errors.
+
+Gap 6 is half closed (2026-12-08): `ARCH_SET_GS` and `ARCH_GET_GS`
+give each thread its own GS base, where Wine keeps the TEB. Without it
+`wineboot` looped forever on a fault it could not handle. 32-bit code
+segments are still missing. Wine now stops with `could not load
+kernel32.dll, status c0000135`: it finds `C:` through the symlink
+`dosdevices/c:` (to `../drive_c`), and OPOS has neither `symlink` (88)
+nor file names with `:` on FAT. Other missing calls: `epoll` (Wine
+falls back to `poll`) and `userfaultfd` (323, optional).
 
 Still open: which Wine release has the most complete Wayland driver.
 
@@ -109,9 +115,9 @@ From `docs/linux-compat.md` and `docs/linux-programs.md`:
    `SIGTRAP` and `SIGFPE` into Windows exceptions. It reads and changes
    the registers in `ucontext_t` and returns through `rt_sigreturn`
    (done: see above).
-6. **Segments.** Wine uses `ARCH_SET_GS` (OPOS has only
-   `ARCH_SET_FS`) and runs 32-bit code with a 32-bit user code
-   segment in the GDT, as Linux has.
+6. **Segments.** Wine uses `ARCH_SET_GS` (done: see above) and runs
+   32-bit code with a 32-bit user code segment in the GDT, as Linux
+   has.
 7. **Graphics.** No X11 or Wayland server.
 8. **Sound.** No ALSA devices (`/dev/snd`). Wine's `winealsa.drv` uses
    them through alsa-lib.

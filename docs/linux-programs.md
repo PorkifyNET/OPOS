@@ -86,8 +86,10 @@ In the order the next programs are likely to hit them.
 4. **Terminal.** Done in step 5 (see there). Still missing: `SIGWINCH`
    on resize, mouse reporting, Unicode beyond ASCII, function keys,
    job control (Ctrl+Z, process groups).
-5. **Signals between processes.** `kill` and `tgkill` to other
-   processes, process groups, `SIGCHLD`.
+5. **Signals between processes.** `kill` and `tgkill` reach the
+   processes a process started and those of the same program (same
+   account and private folder). Missing: other processes, process
+   groups.
 6. **Locks.** Record locks are granted at once and not tracked: two
    processes writing one SQLite database could corrupt it. Fine while
    each program has its own storage; needed before shared files.
@@ -371,8 +373,10 @@ it with the rest of the Store, run `make store STORE_LINUX="lua sqlite busybox"`
   showed its prompt before commands ended.
 - **`SIGCHLD`.** A parent gets it when a child ends.
 - **`rt_sigsuspend` (130).** Waits with a temporary mask.
-- **`kill` (62).** A process may signal itself and the processes it
-  started.
+- **`kill` (62).** A process may signal itself, the processes it
+  started, and processes of the same program: the same account and
+  the same private folder (they can already change each other's
+  files).
 - **`nanosleep`.** A signal interrupts it (Ctrl+C on `sleep`).
 - **Process groups.** `getpgrp`, `getpgid`, `getsid`, `setpgid` and
   `setsid` treat every process as its own group and session.
@@ -424,10 +428,39 @@ Kernel changes:
   `realpath("/proc/self/exe")` reads each part of the path as a link,
   and DOSBox Staging finds its `resources` folder that way.
 - **`SA_SIGINFO` (since the DOSBox package).** A handler installed with
-  `SA_SIGINFO` gets a `siginfo_t` with the signal number (`si_code` 0,
-  `SI_USER`) and a context pointer to a zeroed area; OPOS's own frame,
-  not a Linux `ucontext_t`, restores the registers on return. DOSBox
-  Staging's logger installs its crash handlers this way.
+  `SA_SIGINFO` gets a `siginfo_t` and a Linux `ucontext_t` (since the
+  Windows signals step): every register, the old mask, the alternate
+  stack and the FPU state (`fxsave`). `rt_sigreturn` restores the
+  context as the handler left it, changes included, and returns through
+  `iretq`, so `rcx` and `r11` come back too.
+- **Symbolic links (Windows symlinks step).** `symlink` and `symlinkat`
+  (88, 266) make links on FAT the way Cygwin does: a file with the
+  SYSTEM attribute holding `!<symlink>` and the target, then a NUL
+  (Cygwin's UTF-16 form is read too). Other systems see a small file.
+  Paths follow links in every call (at most 40 per path, else
+  `ELOOP`); `lstat`, `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlink`,
+  `unlink`, `rename`, `mkdir` and `open(O_NOFOLLOW)` act on the link
+  itself, and `getdents64` reports `DT_LNK`. Targets are stored as
+  given; an absolute target is an OPOS path, without the private `/tmp`
+  mapping. Permissions are checked on the path the links lead to. File
+  names may hold `< > : " \ | ? *`, stored as U+F000 plus the character
+  as Cygwin and WSL do (Wine names its drives `dosdevices/c:`).
+- **CPU faults as signals (Windows signals step).** A fault in a program
+  with a handler for its signal enters the handler: page faults and
+  general protection give `SIGSEGV` (`si_addr` the faulting address for
+  page faults), invalid opcodes `SIGILL`, division errors `SIGFPE`,
+  breakpoints `SIGTRAP`, alignment checks `SIGBUS`. Without a handler,
+  or with the signal blocked, the program ends as before (128 + vector).
+- **`sigaltstack` (131), `SA_ONSTACK`, `umask` (95), `tgkill` (234).**
+  Each thread has its own alternate stack. `umask` is kept and reported;
+  FAT has no permission bits to apply it to. `tgkill` signals a thread of
+  any process `kill` may signal (wineserver signals its clients).
+- **`getrusage` (98), `utime`, `utimes`, `futimesat`, `utimensat`.**
+  `getrusage` reports zeros (no CPU time per process yet). FAT keeps
+  no times OPOS reports, so the `utime` calls check the file and change
+  nothing.
+- **Console descriptors with `SCM_RIGHTS`.** Descriptors 0-2 still on
+  the console become an open `/dev/tty` when passed, as `dup` makes them.
 - **`membarrier` (324).** OPOS runs all threads on one CPU, so the
   barrier commands return at once. musl calls it in `dlopen`.
 - **Faults.** A user page fault also logs the faulting address.

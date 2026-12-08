@@ -34,6 +34,8 @@ struct fat16_node {
 #define FAT16_ATTRIBUTE_DIRECTORY 0x10
 #define FAT16_ATTRIBUTE_LONG_NAME 0x0f
 #define FAT16_ATTRIBUTE_VOLUME_ID 0x08
+#define FAT16_ATTRIBUTE_SYSTEM 0x04
+#define FAT16_ATTRIBUTE_ARCHIVE 0x20
 
 /* The fat16_* interface serves both FAT16 and FAT32 volumes. Directory
    cluster 0 always names the root directory, including on FAT32 where the
@@ -153,9 +155,13 @@ bool fat16_directory_next(uint32_t directory_cluster, size_t *cursor,
                           size_t name_capacity, size_t *name_length);
 bool fat16_lookup_name(uint32_t directory_cluster, const char *name,
                        size_t length, struct fat16_node *node);
-/* Allowed: 1-255 printable ASCII characters except < > : " / \ | ? *,
-   not "." or "..", not ending in a space or dot. */
+/* Allowed: 1-255 printable ASCII characters except /, not "." or "..",
+   not ending in a space or dot. < > : " \ | ? *, which Windows does not
+   allow, are stored as U+F000 plus the character, as Cygwin and WSL do:
+   Linux programs (Wine's dosdevices/c:) use them. */
 bool fat16_long_name_valid(const char *name, size_t length);
+/* Sets the 8.3 entry's attribute byte (e.g. SYSTEM for a symlink). */
+bool fat16_set_node_attributes(struct fat16_node *node, uint8_t attributes);
 bool fat16_create_named(uint32_t directory_cluster, const char *name,
                         size_t length, bool directory,
                         struct fat16_node *node);

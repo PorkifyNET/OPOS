@@ -74,10 +74,10 @@
 #define USER_READ_MAX 128
 #define USER_HEAP_MAX_PAGES 8192
 #define USER_IOV_MAX 16
-#define USER_DESCRIPTOR_CAPACITY 64
+#define USER_DESCRIPTOR_CAPACITY 1024
 #define USER_FIRST_FILE_DESCRIPTOR 3
-#define USER_OPEN_FILE_CAPACITY 128
-#define USER_PIPE_CAPACITY 8
+#define USER_OPEN_FILE_CAPACITY 1024
+#define USER_PIPE_CAPACITY 256
 #define USER_PIPE_BUFFER_CAPACITY 4096
 #define USER_FILE_PATH_CAPACITY 256
 #define USER_FILE_IO_MAX 4096
@@ -128,6 +128,18 @@
 #define USER_PROT_EXEC 0x04
 #define USER_PROT_READ 0x01
 #define USER_MMAP_RESERVED (1ULL << 62)
+#define USER_MMAP_SHARED 0x01
+/* In an mmap entry's flags: a MAP_SHARED page and its shared-page entry
+   (bits 32-45). user_mmap_flags leaves them out; paging never sees them. */
+#define USER_MMAP_SHARED_PAGE (1ULL << 61)
+/* A MAP_PRIVATE page still on its file's shared page: mapped read-only
+   until written, then copied (user_copy_on_write). Until then it shows
+   later changes to the file, as on Linux; Wine relies on that for
+   read-only views (wineserver's session memory). */
+#define USER_MMAP_COPY_ON_WRITE (1ULL << 60)
+#define USER_MMAP_SHARE_BITS (USER_MMAP_SHARED_PAGE | USER_MMAP_COPY_ON_WRITE \
+                              | (0x3fffULL << 32))
+#define USER_MMAP_SHARE_ENTRY(flags) ((size_t)(((flags) >> 32) & 0x3fff))
 #define USER_ADDRESS_LIMIT 0x00007ffffffff000ULL
 #define LINUX_CLONE_VM 0x00000100ULL
 #define LINUX_CLONE_VFORK 0x00004000ULL
@@ -143,7 +155,10 @@
 #define LINUX_CLONE_CHILD_SETTID 0x01000000ULL
 #define LINUX_FUTEX_WAIT 0
 #define LINUX_FUTEX_WAKE 1
+#define LINUX_FUTEX_WAIT_BITSET 9
+#define LINUX_FUTEX_WAKE_BITSET 10
 #define LINUX_FUTEX_PRIVATE_FLAG 128
+#define LINUX_FUTEX_CLOCK_REALTIME 256
 #define LINUX_SIG_BLOCK 0
 #define LINUX_SIG_UNBLOCK 1
 #define LINUX_SIG_SETMASK 2
@@ -157,19 +172,17 @@
 #define LINUX_SIGWINCH 28
 #define LINUX_SIG_IGN 1
 #define LINUX_SA_SIGINFO 0x00000004ULL
-/* SA_SIGINFO handlers get a siginfo_t (signal number, si_code SI_USER)
-   and a zeroed ucontext_t-sized area: OPOS's own frame, not a Linux
-   ucontext, restores the registers, so the context is not filled in. */
+#define LINUX_SA_ONSTACK 0x08000000ULL
 #define LINUX_SIGINFO_SIZE 128
-#define LINUX_UCONTEXT_SIZE 1024
 #define LINUX_SA_RESTORER 0x04000000ULL
 #define LINUX_SA_RESTART 0x10000000ULL
 #define LINUX_SA_NODEFER 0x40000000ULL
 #define LINUX_SA_RESETHAND 0x80000000ULL
 #define LINUX_SIGNAL_RED_ZONE_SIZE 128
-#define USER_SIGNAL_FRAME_MAGIC 0x4f504f535349474eULL
 #define LINUX_ARCH_SET_FS 0x1002
 #define LINUX_ARCH_GET_FS 0x1003
+#define LINUX_ARCH_SET_GS 0x1001
+#define LINUX_ARCH_GET_GS 0x1004
 #define LINUX_CLOCK_REALTIME 0
 #define LINUX_CLOCK_MONOTONIC 1
 #define LINUX_UTS_FIELD_SIZE 65
@@ -196,6 +209,10 @@
 #define LINUX_MODE_FIFO 0010000
 #define LINUX_MODE_REGULAR 0100000
 #define LINUX_DIRECTORY_TYPE 4
+#define LINUX_LINK_TYPE 10
+#define LINUX_MODE_LINK 0120000
+#define LINUX_O_NOFOLLOW 0x20000
+#define LINUX_AT_SYMLINK_NOFOLLOW 0x100
 #define LINUX_REGULAR_TYPE 8
 #define KERNEL_CODE_SELECTOR 0x28
 #define KERNEL_DATA_SELECTOR 0x30
@@ -312,7 +329,7 @@ struct user_file_descriptor {
     bool append;
     size_t offset;
     vfs_object_handle object;
-    uint8_t pipe_slot;
+    uint16_t pipe_slot;
     uint8_t device; /* enum user_device, for USER_OPEN_FILE_DEVICE */
     bool console_error; /* /dev/tty copied from stderr: error color */
     bool nonblocking;
@@ -327,6 +344,24 @@ struct user_file_descriptor {
     int socket_error;     /* pending SO_ERROR (negative errno) */
     uint8_t socket_peer_ip[4];
     uint16_t socket_peer_port;
+    /* AF_UNIX (socket_family): pipe_slot receives, pipe_send_slot
+       sends; unix_listener is the bound name's table index + 1. */
+    uint8_t socket_family;
+    uint16_t pipe_send_slot;
+    uint8_t unix_listener;
+    /* MAP_SHARED pages of this file: user_shares index + 1, or 0. */
+    uint8_t share;
+};
+
+/* SCM_RIGHTS files in flight in an AF_UNIX pipe, given with the byte
+   at stream position (open file slots, each holding a reference). */
+#define USER_PIPE_RIGHTS 8
+#define USER_PIPE_RIGHTS_FILES 8
+struct user_pipe_rights {
+    uint64_t position;
+    uint64_t length; /* bytes of its message: a read stops after them */
+    uint8_t count;
+    uint16_t slots[USER_PIPE_RIGHTS_FILES];
 };
 
 struct user_pipe {
@@ -337,13 +372,19 @@ struct user_pipe {
     size_t write_offset;
     size_t size;
     uint8_t data[USER_PIPE_BUFFER_CAPACITY];
+    /* AF_UNIX only: bytes read and written so far, and the rights. */
+    uint64_t read_total;
+    uint64_t write_total;
+    uint8_t rights_count;
+    struct user_pipe_rights rights[USER_PIPE_RIGHTS];
+    uint64_t rights_end; /* where the message with the last rights ends */
 };
 
 struct user_descriptor {
     bool used;
     bool closed;
     bool close_on_exec;
-    uint8_t file_slot;
+    uint16_t file_slot;
 };
 
 struct linux_syscall_frame {
@@ -379,13 +420,6 @@ struct linux_signal_action {
     uint64_t mask;
 };
 
-struct user_signal_frame {
-    uint64_t magic;
-    struct linux_syscall_frame registers;
-    uintptr_t stack_pointer;
-    uint64_t signal_mask;
-    uint8_t fpu_state[SCHEDULER_FPU_STATE_SIZE] __attribute__((aligned(16)));
-};
 
 /* One page of the mmap area: its physical page and paging flags
    (USER_MMAP_RESERVED: not mapped, PROT_NONE). Both 0: free. Page 0 with
@@ -401,6 +435,7 @@ struct user_process {
     enum user_process_state state;
     uint64_t fault_status;
     bool faulted;
+    uint32_t file_mode_mask; /* umask */
     volatile bool kill_requested;
     /* exit_group with other threads alive: they end with this status. */
     volatile bool group_exit;
@@ -434,6 +469,11 @@ struct user_process {
     struct permission_identity identity;
 };
 
+/* An iretq frame, then rcx and r11 (interrupts.S reads these offsets). */
+struct user_full_return {
+    uint64_t rip, cs, rflags, rsp, ss, rcx, r11;
+};
+
 struct user_thread {
     bool active;
     uint64_t id;
@@ -445,7 +485,19 @@ struct user_thread {
     /* rt_sigsuspend: the mask to restore once a signal is handled. */
     bool suspend_restore;
     uint64_t suspend_mask;
+    /* sigaltstack; size 0: none. */
+    uintptr_t alt_stack;
+    size_t alt_stack_size;
+    /* This syscall returns with every register, through iretq. */
+    bool full_return;
+    struct user_full_return full;
 };
+
+static int64_t user_linux_signal_return(struct user_thread *thread,
+                                        struct linux_syscall_frame *frame);
+static int64_t user_linux_sigaltstack(struct user_thread *thread,
+                                      uintptr_t new_address,
+                                      uintptr_t old_address);
 
 struct user_thread_job {
     bool active;
@@ -456,6 +508,7 @@ struct user_thread_job {
     uintptr_t clear_child_tid;
     uintptr_t robust_list;
     uint64_t signal_mask;
+    uint64_t gs_base;
     struct linux_syscall_frame frame;
 };
 
@@ -464,6 +517,8 @@ struct user_futex_queue {
     struct user_process *process;
     uintptr_t address;
     size_t waiters;
+    /* Counts wakes, so a waiter tells a wake from its timeout. */
+    size_t woken;
 };
 
 enum user_child_state {
@@ -484,6 +539,7 @@ struct user_child_job {
     uintptr_t fork_stack_pointer;
     struct linux_syscall_frame fork_frame;
     uint64_t fork_signal_mask;
+    uint64_t fork_gs_base;
     size_t cwd_length;
     char cwd[USER_FILE_PATH_CAPACITY];
     struct permission_identity identity;
@@ -684,6 +740,9 @@ static int64_t user_linux_kill(struct user_process *process,
 static struct user_process *user_running_process(uint64_t process_id);
 static bool user_process_signal_one(struct user_process *process,
                                     uint64_t signal_number);
+static struct user_process *user_running_process(uint64_t process_id);
+static bool user_may_signal(const struct user_process *sender,
+                            const struct user_process *receiver);
 static void user_console_write(uint64_t file_descriptor, const char *data,
                                size_t length);
 static void user_child_worker(void *argument);
@@ -972,10 +1031,26 @@ static uint64_t user_mmap_page(const struct user_process *process, size_t index)
     return chunk == NULL ? 0 : chunk[index % USER_MMAP_CHUNK_PAGES].page;
 }
 
-static uint64_t user_mmap_flags(const struct user_process *process, size_t index) {
+/* The flags as stored, shared-page bits included. */
+static uint64_t user_mmap_raw_flags(const struct user_process *process,
+                                    size_t index) {
     const struct user_mmap_entry *chunk =
         user_mmap_chunk(process, index / USER_MMAP_CHUNK_PAGES);
     return chunk == NULL ? 0 : chunk[index % USER_MMAP_CHUNK_PAGES].flags;
+}
+
+static uint64_t user_mmap_flags(const struct user_process *process, size_t index) {
+    return user_mmap_raw_flags(process, index) & ~USER_MMAP_SHARE_BITS;
+}
+
+/* What the page tables get for stored flags: copy-on-write pages stay
+   read-only. */
+static uint64_t user_mmap_paging_flags(uint64_t raw_flags) {
+    uint64_t flags = raw_flags & ~USER_MMAP_SHARE_BITS;
+    if ((raw_flags & USER_MMAP_COPY_ON_WRITE) != 0) {
+        flags &= ~(uint64_t)PAGING_WRITABLE;
+    }
+    return flags;
 }
 
 /* Whether the page is mapped or reserved (with or without memory). */
@@ -1205,6 +1280,266 @@ static void user_mmap_record_interpreter(struct user_process *process,
     }
 }
 
+/*
+ * MAP_SHARED pages. Every mapping of one page of the same open file (the
+ * same descriptor, a dup, a fork, or one passed with SCM_RIGHTS), or of
+ * one shared anonymous mapping across fork, uses the same physical page.
+ * A share holds a reference to its open file until its last page goes.
+ * A page that was ever mapped writable is written back to the file (up
+ * to the file's size) on msync and when its last mapping goes.
+ * shortcut: separate open() calls of one file do not share pages, and
+ * read()/write() see mapped changes only once written back; a page cache
+ * in the VFS would fix both when a program needs that.
+ */
+#define USER_SHARES 64
+#define USER_SHARED_PAGES 16384
+#define USER_SHARED_HASH 32768
+
+struct user_share {
+    bool used;
+    bool has_file;
+    uint16_t file_slot;
+    uint64_t pages;
+};
+
+struct user_shared_page {
+    uint64_t physical;
+    uint64_t file_page;
+    uint32_t users;
+    uint8_t share;
+    bool written;
+};
+
+static struct user_share user_shares[USER_SHARES];
+static struct user_shared_page user_shared_pages[USER_SHARED_PAGES];
+static uint16_t user_shared_hash[USER_SHARED_HASH]; /* entry + 1; 0 empty */
+static size_t user_shared_next_free;
+
+static void user_release_file_slot(uint16_t slot);
+
+static size_t user_shared_bucket(uint8_t share, uint64_t file_page) {
+    uint64_t key = (file_page + 1) * 0x9e3779b97f4a7c15ULL
+        ^ ((uint64_t)share + 1) * 0xc2b2ae3d27d4eb4fULL;
+    return (size_t)(key >> 33) & (USER_SHARED_HASH - 1);
+}
+
+/* The entry for file_page of share, or USER_SHARED_PAGES. */
+static size_t user_shared_find(uint8_t share, uint64_t file_page) {
+    for (size_t slot = user_shared_bucket(share, file_page);
+         user_shared_hash[slot] != 0;
+         slot = (slot + 1) & (USER_SHARED_HASH - 1)) {
+        size_t entry = user_shared_hash[slot] - 1u;
+        if (user_shared_pages[entry].share == share
+            && user_shared_pages[entry].file_page == file_page) {
+            return entry;
+        }
+    }
+    return USER_SHARED_PAGES;
+}
+
+static void user_shared_unhash(size_t entry) {
+    const struct user_shared_page *page = &user_shared_pages[entry];
+    size_t hole = user_shared_bucket(page->share, page->file_page);
+    while (user_shared_hash[hole] != entry + 1) {
+        hole = (hole + 1) & (USER_SHARED_HASH - 1);
+    }
+    /* Backward-shift deletion keeps every probe chain unbroken. */
+    for (size_t next = (hole + 1) & (USER_SHARED_HASH - 1);
+         user_shared_hash[next] != 0;
+         next = (next + 1) & (USER_SHARED_HASH - 1)) {
+        const struct user_shared_page *moved =
+            &user_shared_pages[user_shared_hash[next] - 1u];
+        size_t home = user_shared_bucket(moved->share, moved->file_page);
+        bool stays = hole < next ? home > hole && home <= next
+                                 : home > hole || home <= next;
+        if (!stays) {
+            user_shared_hash[hole] = user_shared_hash[next];
+            hole = next;
+        }
+    }
+    user_shared_hash[hole] = 0;
+}
+
+static void user_shared_write_back(const struct user_shared_page *page) {
+    const struct user_share *share = &user_shares[page->share];
+    if (!page->written || !share->has_file) {
+        return;
+    }
+    struct user_file_descriptor *file = &open_files[share->file_slot];
+    struct vfs_metadata metadata;
+    uint8_t *data = physical_page_to_hhdm(page->physical);
+    uint64_t offset = page->file_page * PAGE_SIZE;
+    if (!file->used || data == NULL
+        || !vfs_object_metadata(file->object, &metadata)
+        || offset >= metadata.size) {
+        return;
+    }
+    size_t bytes = metadata.size - offset < PAGE_SIZE
+        ? (size_t)(metadata.size - offset) : PAGE_SIZE;
+    size_t written = 0;
+    (void)vfs_object_write_at(file->object, (size_t)offset, data, bytes,
+                              &written);
+}
+
+/* Ends a share that has no pages left. */
+static void user_share_drop_if_empty(uint8_t share) {
+    struct user_share *entry = &user_shares[share];
+    if (!entry->used || entry->pages != 0) {
+        return;
+    }
+    bool has_file = entry->has_file;
+    uint16_t slot = entry->file_slot;
+    *entry = (struct user_share){0};
+    if (has_file) {
+        open_files[slot].share = 0;
+        user_release_file_slot(slot);
+    }
+}
+
+/* Drops one mapping of a shared page; the last one frees it. */
+static bool user_shared_put(size_t entry) {
+    struct user_shared_page *page = &user_shared_pages[entry];
+    if (entry >= USER_SHARED_PAGES || page->users == 0) {
+        return false;
+    }
+    if (--page->users != 0) {
+        return true;
+    }
+    user_shared_write_back(page);
+    user_shared_unhash(entry);
+    uint8_t share = page->share;
+    bool freed = physical_page_free(page->physical);
+    *page = (struct user_shared_page){0};
+    user_shares[share].pages--;
+    user_share_drop_if_empty(share);
+    return freed;
+}
+
+/* The share for MAP_SHARED of file (NULL: a new anonymous one), or
+   USER_SHARES when none is free. */
+static size_t user_share_for(struct user_file_descriptor *file) {
+    if (file != NULL && file->share != 0) {
+        return file->share - 1u;
+    }
+    for (size_t i = 0; i < USER_SHARES; i++) {
+        if (!user_shares[i].used) {
+            user_shares[i] = (struct user_share){
+                .used = true,
+                .has_file = file != NULL,
+                .file_slot = file != NULL ? (uint16_t)(file - open_files) : 0,
+            };
+            if (file != NULL) {
+                file->references++;
+                file->share = (uint8_t)(i + 1);
+            }
+            return i;
+        }
+    }
+    return USER_SHARES;
+}
+
+/* The page for file_page of share with one more mapping (a new one is
+   zeroed and filled from the file); its entry goes to *entry. 0 when
+   memory or the table is full. */
+static uint64_t user_shared_get(uint8_t share, uint64_t file_page,
+                                bool writable, size_t *entry) {
+    size_t found = user_shared_find(share, file_page);
+    if (found == USER_SHARED_PAGES) {
+        for (size_t i = 0; i < USER_SHARED_PAGES; i++) {
+            size_t at = (user_shared_next_free + i) % USER_SHARED_PAGES;
+            if (user_shared_pages[at].users == 0) {
+                found = at;
+                break;
+            }
+        }
+        if (found == USER_SHARED_PAGES) {
+            return 0;
+        }
+        uint64_t physical = user_mmap_zeroed_page();
+        if (physical == 0) {
+            return 0;
+        }
+        const struct user_share *owner = &user_shares[share];
+        const struct user_file_descriptor *file =
+            owner->has_file ? &open_files[owner->file_slot] : NULL;
+        struct vfs_metadata metadata;
+        uint64_t offset = file_page * PAGE_SIZE;
+        if (file != NULL && vfs_object_metadata(file->object, &metadata)
+            && offset < metadata.size) {
+            size_t bytes = metadata.size - offset < PAGE_SIZE
+                ? (size_t)(metadata.size - offset) : PAGE_SIZE;
+            size_t read = 0;
+            if (!vfs_object_read_at(file->object, (size_t)offset,
+                                    physical_page_to_hhdm(physical), bytes,
+                                    &read)) {
+                (void)physical_page_free(physical);
+                return 0;
+            }
+        }
+        user_shared_pages[found] = (struct user_shared_page){
+            .physical = physical,
+            .file_page = file_page,
+            .share = share,
+        };
+        size_t slot = user_shared_bucket(share, file_page);
+        while (user_shared_hash[slot] != 0) {
+            slot = (slot + 1) & (USER_SHARED_HASH - 1);
+        }
+        user_shared_hash[slot] = (uint16_t)(found + 1);
+        user_shares[share].pages++;
+        user_shared_next_free = (found + 1) % USER_SHARED_PAGES;
+    }
+    user_shared_pages[found].users++;
+    user_shared_pages[found].written |= writable;
+    *entry = found;
+    return user_shared_pages[found].physical;
+}
+
+/* Frees one mmap page: a shared one through its count. */
+static bool user_mmap_free_page(uint64_t physical, uint64_t raw_flags) {
+    if ((raw_flags & USER_MMAP_SHARED_PAGE) != 0) {
+        return user_shared_put(USER_MMAP_SHARE_ENTRY(raw_flags));
+    }
+    return physical_page_free(physical);
+}
+
+bool user_copy_on_write(uintptr_t address) {
+    struct user_process *process = scheduler_current_context();
+    if (process == NULL || address < USER_MMAP_BASE
+        || address >= USER_MMAP_BASE + USER_MMAP_MAX_PAGES * PAGE_SIZE) {
+        return false;
+    }
+    size_t index = (address - USER_MMAP_BASE) / PAGE_SIZE;
+    uint64_t raw = user_mmap_raw_flags(process, index);
+    uint64_t flags = raw & ~USER_MMAP_SHARE_BITS;
+    uint64_t old_page = user_mmap_page(process, index);
+    if ((raw & USER_MMAP_COPY_ON_WRITE) == 0 || old_page == 0
+        || flags == USER_MMAP_RESERVED || (flags & PAGING_WRITABLE) == 0) {
+        return false;
+    }
+    uint64_t new_page = physical_page_alloc();
+    uint8_t *to = new_page == 0 ? NULL : physical_page_to_hhdm(new_page);
+    const uint8_t *from = physical_page_to_hhdm(old_page);
+    if (to == NULL || from == NULL) {
+        if (new_page != 0) {
+            (void)physical_page_free(new_page);
+        }
+        return false;
+    }
+    for (size_t i = 0; i < PAGE_SIZE; i++) {
+        to[i] = from[i];
+    }
+    uintptr_t page_address = USER_MMAP_BASE + index * PAGE_SIZE;
+    if (!paging_unmap_page(page_address, NULL)
+        || !paging_map_page(page_address, new_page, flags)) {
+        (void)physical_page_free(new_page);
+        return false;
+    }
+    user_mmap_set(process, index, new_page, flags);
+    (void)user_shared_put(USER_MMAP_SHARE_ENTRY(raw));
+    return true;
+}
+
 static bool release_mmap_pages(struct user_process *process, size_t first_page,
                                size_t page_count) {
     if (process == NULL) {
@@ -1237,7 +1572,8 @@ static bool release_mmap_pages(struct user_process *process, size_t first_page,
             released = false;
             continue;
         }
-        if (!physical_page_free(physical_page)) {
+        if (!user_mmap_free_page(physical_page,
+                                 user_mmap_raw_flags(process, i))) {
             released = false;
             continue;
         }
@@ -1987,10 +2323,25 @@ static void user_path_remove_component(char path[], size_t *path_length) {
     }
 }
 
-static int64_t user_resolve_file_path(struct user_process *process,
-                                      int64_t directory_descriptor,
-                                      uintptr_t path_address, char path[],
-                                      size_t *path_length) {
+static void user_rewrite_path(char path[], size_t *path_length,
+                              const char *old_path, size_t old_length,
+                              const char *new_path, size_t new_length);
+static bool user_path_prefix_equal(const char *path, size_t path_length,
+                                   const char *prefix,
+                                   size_t prefix_length);
+
+/*
+ * A program's path as an OPOS path: relative to the working folder or a
+ * directory descriptor, "." and ".." removed, /tmp mapped, and symlinks
+ * followed (the last component's only when follow_last: lstat, readlink,
+ * unlink, rename and the like act on the link itself). Callers check
+ * permissions on the result, so a link cannot reach further than its
+ * target's own path could.
+ */
+static int64_t user_resolve_path(struct user_process *process,
+                                 int64_t directory_descriptor,
+                                 uintptr_t path_address, char path[],
+                                 size_t *path_length, bool follow_last) {
     if (process == NULL || path == NULL || path_length == NULL) {
         return -22;
     }
@@ -2061,8 +2412,39 @@ static int64_t user_resolve_file_path(struct user_process *process,
     if (output_length == 0 || path[0] != '/') {
         return -2;
     }
+    /* OPOS has no shared /tmp: a confined program's /tmp is its own
+       <home>/tmp, which TMPDIR names too (Wine keeps wineserver's socket
+       in /tmp/.wine-<uid> whatever TMPDIR says). */
+    const char *own = process->identity.private_path;
+    if (process->identity.confined && own[0] != '\0') {
+        char tmp[USER_FILE_PATH_CAPACITY];
+        size_t tmp_length = 0;
+        while (own[tmp_length] != '\0'
+               && tmp_length + 5 < sizeof(tmp)) {
+            tmp[tmp_length] = own[tmp_length];
+            tmp_length++;
+        }
+        for (size_t i = 0; i < 4; i++) {
+            tmp[tmp_length++] = "/tmp"[i];
+        }
+        user_rewrite_path(path, &output_length, "/tmp", 4, tmp,
+                          tmp_length);
+    }
+    int followed = vfs_follow_links(path, output_length, follow_last, path,
+                                    USER_FILE_PATH_CAPACITY, &output_length);
+    if (followed != 0) {
+        return followed;
+    }
     *path_length = output_length;
     return 0;
+}
+
+static int64_t user_resolve_file_path(struct user_process *process,
+                                      int64_t directory_descriptor,
+                                      uintptr_t path_address, char path[],
+                                      size_t *path_length) {
+    return user_resolve_path(process, directory_descriptor, path_address,
+                             path, path_length, true);
 }
 
 /* Real-time clock as decimal YYYYMMDDhhmmss, or 0 when unreadable. */
@@ -2413,10 +2795,17 @@ static int64_t user_linux_open_file(struct user_process *process,
 
     char path[USER_FILE_PATH_CAPACITY];
     size_t path_length;
-    int64_t copied = user_resolve_file_path(process, directory_descriptor,
-                                            path_address, path, &path_length);
+    int64_t copied = user_resolve_path(process, directory_descriptor,
+                                       path_address, path, &path_length,
+                                       (flags & LINUX_O_NOFOLLOW) == 0);
     if (copied != 0) {
         return copied;
+    }
+    if ((flags & LINUX_O_NOFOLLOW) != 0) {
+        struct vfs_metadata link;
+        if (vfs_stat(path, path_length, &link) && link.symlink) {
+            return -40;
+        }
     }
     bool modifies = access != LINUX_O_RDONLY
         || (flags & (LINUX_O_CREAT | LINUX_O_TRUNC)) != 0;
@@ -2470,7 +2859,7 @@ static int64_t user_linux_open_file(struct user_process *process,
         process->descriptors[descriptor_slot] = (struct user_descriptor) {
             .used = true,
             .close_on_exec = (flags & LINUX_O_CLOEXEC) != 0,
-            .file_slot = (uint8_t)file_slot,
+            .file_slot = (uint16_t)file_slot,
         };
         return (int64_t)descriptor_slot;
     }
@@ -2528,7 +2917,7 @@ static int64_t user_linux_open_file(struct user_process *process,
     process->descriptors[descriptor_slot] = (struct user_descriptor) {
         .used = true,
         .close_on_exec = (flags & LINUX_O_CLOEXEC) != 0,
-        .file_slot = (uint8_t)file_slot,
+        .file_slot = (uint16_t)file_slot,
     };
     return (int64_t)descriptor_slot;
 }
@@ -2586,7 +2975,7 @@ static int64_t user_linux_pipe(struct user_process *process,
         .references = 1,
         .kind = USER_OPEN_FILE_PIPE_READ,
         .readable = true,
-        .pipe_slot = (uint8_t)pipe_slot,
+        .pipe_slot = (uint16_t)pipe_slot,
         .nonblocking = (flags & LINUX_O_NONBLOCK) != 0,
     };
     open_files[file_slots[1]] = (struct user_file_descriptor) {
@@ -2594,19 +2983,19 @@ static int64_t user_linux_pipe(struct user_process *process,
         .references = 1,
         .kind = USER_OPEN_FILE_PIPE_WRITE,
         .writable = true,
-        .pipe_slot = (uint8_t)pipe_slot,
+        .pipe_slot = (uint16_t)pipe_slot,
         .nonblocking = (flags & LINUX_O_NONBLOCK) != 0,
     };
     bool close_on_exec = (flags & LINUX_O_CLOEXEC) != 0;
     process->descriptors[descriptor_slots[0]] = (struct user_descriptor) {
         .used = true,
         .close_on_exec = close_on_exec,
-        .file_slot = (uint8_t)file_slots[0],
+        .file_slot = (uint16_t)file_slots[0],
     };
     process->descriptors[descriptor_slots[1]] = (struct user_descriptor) {
         .used = true,
         .close_on_exec = close_on_exec,
-        .file_slot = (uint8_t)file_slots[1],
+        .file_slot = (uint16_t)file_slots[1],
     };
     uint32_t *descriptors = (uint32_t *)descriptor_address;
     descriptors[0] = (uint32_t)descriptor_slots[0];
@@ -2720,7 +3109,7 @@ static int64_t user_duplicate_descriptor(struct user_process *process,
     process->descriptors[new_descriptor] = (struct user_descriptor) {
         .used = true,
         .close_on_exec = close_on_exec,
-        .file_slot = (uint8_t)file_slot,
+        .file_slot = (uint16_t)file_slot,
     };
     return (int64_t)new_descriptor;
 }
@@ -2750,6 +3139,25 @@ static void user_linux_fill_stat(struct linux_stat *stat,
     stat->block_size = 512;
     stat->block_count = (int64_t)((metadata->size + 511) / 512);
 }
+
+/* A confined program's own storage is its alone, so stat says so (Wine
+   refuses a server folder that others could open). */
+static void user_stat_private_mode(const struct user_process *process,
+                                   const char *path, size_t length,
+                                   struct linux_stat *stat) {
+    const char *own = process->identity.private_path;
+    size_t own_length = 0;
+    while (own[own_length] != '\0') {
+        own_length++;
+    }
+    if (process->identity.confined && own_length != 0
+        && user_path_prefix_equal(path, length, own, own_length)) {
+        stat->mode &= ~077u;
+    }
+}
+
+static int64_t user_unix_stat(const char *path, size_t length,
+                              struct linux_stat *stat);
 
 /*
  * Whether path is a folder on the way to the confined program's own
@@ -2795,15 +3203,16 @@ static bool user_path_leads_to_own(const struct user_process *process,
 static int64_t user_linux_stat_path(struct user_process *process,
                                     int64_t directory_descriptor,
                                     uintptr_t path_address,
-                                    uintptr_t stat_address) {
+                                    uintptr_t stat_address, bool follow) {
     if (!paging_user_range_valid(stat_address, sizeof(struct linux_stat),
                                  true, false)) {
         return -14;
     }
     char path[USER_FILE_PATH_CAPACITY];
     size_t path_length;
-    int64_t copied = user_resolve_file_path(process, directory_descriptor,
-                                            path_address, path, &path_length);
+    int64_t copied = user_resolve_path(process, directory_descriptor,
+                                       path_address, path, &path_length,
+                                       follow);
     if (copied != 0) {
         return copied;
     }
@@ -2816,26 +3225,35 @@ static int64_t user_linux_stat_path(struct user_process *process,
         && !user_path_leads_to_own(process, path, path_length)) {
         return -13;
     }
+    if (user_unix_stat(path, path_length,
+                       (struct linux_stat *)stat_address) == 0) {
+        ((struct linux_stat *)stat_address)->uid = user_linux_uid(process);
+        ((struct linux_stat *)stat_address)->gid = user_linux_uid(process);
+        return 0;
+    }
     struct vfs_metadata metadata;
     if (!vfs_stat(path, path_length, &metadata)) {
         return -2;
     }
     user_linux_fill_stat((struct linux_stat *)stat_address, &metadata);
+    user_stat_private_mode(process, path, path_length,
+                           (struct linux_stat *)stat_address);
+    if (metadata.symlink) {
+        struct linux_stat *stat = (struct linux_stat *)stat_address;
+        char target[VFS_LINK_TARGET_MAX + 1];
+        size_t target_length = 0;
+        (void)vfs_read_link(path, path_length, target, sizeof(target),
+                            &target_length);
+        stat->mode = LINUX_MODE_LINK | 0777;
+        stat->size = (int64_t)target_length;
+    }
     ((struct linux_stat *)stat_address)->uid = user_linux_uid(process);
     ((struct linux_stat *)stat_address)->gid = user_linux_uid(process);
     return 0;
 }
 
-static int64_t user_linux_change_directory(struct user_process *process,
-                                           int64_t directory_descriptor,
-                                           uintptr_t path_address) {
-    char path[USER_FILE_PATH_CAPACITY];
-    size_t path_length;
-    int64_t resolved = user_resolve_file_path(process, directory_descriptor,
-                                              path_address, path, &path_length);
-    if (resolved != 0) {
-        return resolved;
-    }
+static int64_t user_enter_directory(struct user_process *process,
+                                    const char *path, size_t path_length) {
     if (!user_path_allowed(process, path, path_length, PERMISSION_READ)) {
         return -13;
     }
@@ -2851,6 +3269,83 @@ static int64_t user_linux_change_directory(struct user_process *process,
         process->cwd[i] = path[i];
     }
     return 0;
+}
+
+static int64_t user_linux_change_directory(struct user_process *process,
+                                           int64_t directory_descriptor,
+                                           uintptr_t path_address) {
+    char path[USER_FILE_PATH_CAPACITY];
+    size_t path_length;
+    int64_t resolved = user_resolve_file_path(process, directory_descriptor,
+                                              path_address, path, &path_length);
+    if (resolved != 0) {
+        return resolved;
+    }
+    return user_enter_directory(process, path, path_length);
+}
+
+/* fchdir */
+static int64_t user_linux_change_directory_to(struct user_process *process,
+                                              uint64_t descriptor) {
+    struct user_file_descriptor *file = user_file_descriptor(process,
+                                                             descriptor);
+    if (file == NULL) {
+        return -9;
+    }
+    char path[USER_FILE_PATH_CAPACITY];
+    size_t path_length;
+    if (file->kind != USER_OPEN_FILE_VFS || !file->directory) {
+        return -20;
+    }
+    if (!vfs_object_namespace_path(file->object, path, sizeof(path),
+                                   &path_length)) {
+        return -2;
+    }
+    return user_enter_directory(process, path, path_length);
+}
+
+/*
+ * statfs and fstatfs (struct statfs, 120 bytes): FAT, 4 KiB blocks.
+ * shortcut: fixed sizes (1 GiB, half free), as the VFS cannot tell free
+ * space yet; read the volume's free count once a program needs it.
+ */
+static int64_t user_fill_statfs(uintptr_t address) {
+    if (!paging_user_range_valid(address, 120, true, false)) {
+        return -14;
+    }
+    uint64_t *words = (uint64_t *)address;
+    for (size_t i = 0; i < 15; i++) {
+        words[i] = 0;
+    }
+    words[0] = 0x4d44;     /* f_type: MSDOS_SUPER_MAGIC */
+    words[1] = 4096;       /* f_bsize */
+    words[2] = 262144;     /* f_blocks */
+    words[3] = 131072;     /* f_bfree */
+    words[4] = 131072;     /* f_bavail */
+    words[8] = 255;        /* f_namelen */
+    words[9] = 4096;       /* f_frsize */
+    return 0;
+}
+
+static int64_t user_linux_statfs(struct user_process *process,
+                                 uintptr_t path_address, uintptr_t address) {
+    char path[USER_FILE_PATH_CAPACITY];
+    size_t path_length;
+    int64_t resolved = user_resolve_file_path(process, LINUX_AT_FDCWD,
+                                              path_address, path,
+                                              &path_length);
+    if (resolved != 0) {
+        return resolved;
+    }
+    struct vfs_metadata metadata;
+    if (!user_path_allowed(process, path, path_length, PERMISSION_READ)
+        && !user_path_leads_to_own(process, path, path_length)) {
+        return -13;
+    }
+    if (!vfs_stat(path, path_length, &metadata)) {
+        return -2;
+    }
+    return user_fill_statfs(address);
 }
 
 static int64_t user_linux_get_current_directory(struct user_process *process,
@@ -2876,8 +3371,9 @@ static int64_t user_linux_make_directory(struct user_process *process,
                                          uintptr_t path_address) {
     char path[USER_FILE_PATH_CAPACITY];
     size_t path_length;
-    int64_t resolved = user_resolve_file_path(process, directory_descriptor,
-                                              path_address, path, &path_length);
+    int64_t resolved = user_resolve_path(process, directory_descriptor,
+                                         path_address, path, &path_length,
+                                         false);
     if (resolved != 0) {
         return resolved;
     }
@@ -2901,18 +3397,24 @@ static int64_t user_linux_make_directory(struct user_process *process,
     return vfs_create_directory(path, path_length) ? 0 : -5;
 }
 
+static bool user_unix_unlink(const char *path, size_t length);
+
 static int64_t user_linux_remove(struct user_process *process,
                                  int64_t directory_descriptor,
                                  uintptr_t path_address, bool directory) {
     char path[USER_FILE_PATH_CAPACITY];
     size_t path_length;
-    int64_t resolved = user_resolve_file_path(process, directory_descriptor,
-                                              path_address, path, &path_length);
+    int64_t resolved = user_resolve_path(process, directory_descriptor,
+                                         path_address, path, &path_length,
+                                         false);
     if (resolved != 0) {
         return resolved;
     }
     if (!user_path_allowed(process, path, path_length, PERMISSION_REMOVE)) {
         return -13;
+    }
+    if (!directory && user_unix_unlink(path, path_length)) {
+        return 0;
     }
     struct vfs_metadata metadata;
     if (!vfs_stat(path, path_length, &metadata)) {
@@ -3016,15 +3518,15 @@ static int64_t user_linux_rename(struct user_process *process,
     char new_path[USER_FILE_PATH_CAPACITY];
     size_t old_path_length;
     size_t new_path_length;
-    int64_t resolved = user_resolve_file_path(
+    int64_t resolved = user_resolve_path(
         process, old_directory_descriptor, old_path_address,
-        old_path, &old_path_length);
+        old_path, &old_path_length, false);
     if (resolved != 0) {
         return resolved;
     }
-    resolved = user_resolve_file_path(
+    resolved = user_resolve_path(
         process, new_directory_descriptor, new_path_address,
-        new_path, &new_path_length);
+        new_path, &new_path_length, false);
     if (resolved != 0) {
         return resolved;
     }
@@ -3166,6 +3668,13 @@ static int64_t user_linux_fstat(struct user_process *process,
         return -5;
     }
     user_linux_fill_stat(stat, &metadata);
+    char object_path[USER_FILE_PATH_CAPACITY];
+    size_t object_path_length;
+    if (vfs_object_namespace_path(file->object, object_path,
+                                  sizeof(object_path), &object_path_length)) {
+        user_stat_private_mode(process, object_path, object_path_length,
+                               stat);
+    }
     stat->uid = user_linux_uid(process);
     stat->gid = user_linux_uid(process);
     return 0;
@@ -3224,7 +3733,8 @@ static int64_t user_linux_getdents64(struct user_process *process,
             }
             name_length = entry.name_length;
             inode = entry.inode;
-            type = entry.type == VFS_NODE_DIRECTORY
+            type = entry.symlink ? LINUX_LINK_TYPE
+                : entry.type == VFS_NODE_DIRECTORY
                 ? LINUX_DIRECTORY_TYPE : LINUX_REGULAR_TYPE;
         }
         size_t record_length = (offsetof(struct linux_dirent64, name)
@@ -3435,7 +3945,8 @@ static bool user_free_mmap_physical(struct user_process *process,
          chunk = user_mmap_next_chunk(process, chunk + 1)) {
         struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
         for (size_t i = 0; i < USER_MMAP_CHUNK_PAGES; i++) {
-            if (entries[i].page != 0 && !physical_page_free(entries[i].page)) {
+            if (entries[i].page != 0
+                && !user_mmap_free_page(entries[i].page, entries[i].flags)) {
                 released = false;
             }
             entries[i] = (struct user_mmap_entry) {0};
@@ -3531,11 +4042,12 @@ static bool user_map_cloned_process(struct user_process *process) {
         const struct user_mmap_entry *entries = user_mmap_chunk(process, chunk);
         for (size_t j = 0; entries != NULL && j < USER_MMAP_CHUNK_PAGES; j++) {
             size_t i = chunk * USER_MMAP_CHUNK_PAGES + j;
+            uint64_t flags = user_mmap_paging_flags(entries[j].flags);
             if (entries[j].page != 0
-                && entries[j].flags != USER_MMAP_RESERVED
-                && (entries[j].flags == 0
+                && flags != USER_MMAP_RESERVED
+                && (flags == 0
                     || !paging_map_page(USER_MMAP_BASE + i * PAGE_SIZE,
-                                        entries[j].page, entries[j].flags))) {
+                                        entries[j].page, flags))) {
                 return false;
             }
         }
@@ -3578,18 +4090,42 @@ static struct user_futex_queue *user_futex_queue(
 static size_t user_futex_wake_locked(struct user_process *process,
                                      uintptr_t address, size_t maximum) {
     struct user_futex_queue *queue = user_futex_queue(process, address, false);
-    return queue == NULL ? 0
-        : scheduler_wake_event_count(queue, maximum);
+    if (queue == NULL) {
+        return 0;
+    }
+    size_t woken = scheduler_wake_event_count(queue, maximum);
+    if (woken != 0) {
+        queue->woken++;
+    }
+    return woken;
 }
 
+static void user_wall_time(uint64_t *seconds, uint64_t *nanoseconds);
+
+/*
+ * futex: WAIT and WAKE, and the BITSET forms (the bitset is not kept:
+ * every waiter matches). WAIT's timeout is relative; WAIT_BITSET's is
+ * absolute, on CLOCK_MONOTONIC or with FUTEX_CLOCK_REALTIME on
+ * CLOCK_REALTIME. Waits end on timer ticks (10 ms).
+ */
 static int64_t user_linux_futex(struct user_process *process,
                                 const struct linux_syscall_frame *frame) {
     uintptr_t address = (uintptr_t)frame->rdi;
     uint32_t operation = (uint32_t)frame->rsi;
-    uint32_t command = operation & ~(uint32_t)LINUX_FUTEX_PRIVATE_FLAG;
+    uint32_t command = operation & ~(uint32_t)(LINUX_FUTEX_PRIVATE_FLAG
+                                               | LINUX_FUTEX_CLOCK_REALTIME);
+    if (command == LINUX_FUTEX_WAKE_BITSET) {
+        command = LINUX_FUTEX_WAKE;
+    }
+    bool absolute = command == LINUX_FUTEX_WAIT_BITSET;
+    if (absolute) {
+        command = LINUX_FUTEX_WAIT;
+    }
     if (process == NULL || (address & (sizeof(uint32_t) - 1)) != 0
-        || (operation & ~(uint32_t)(LINUX_FUTEX_PRIVATE_FLAG | 0x7f)) != 0
-        || (command != LINUX_FUTEX_WAIT && command != LINUX_FUTEX_WAKE)) {
+        || (operation & ~(uint32_t)(LINUX_FUTEX_PRIVATE_FLAG
+                                    | LINUX_FUTEX_CLOCK_REALTIME | 0x7f)) != 0
+        || (command != LINUX_FUTEX_WAIT && command != LINUX_FUTEX_WAKE)
+        || ((operation & LINUX_FUTEX_CLOCK_REALTIME) != 0 && !absolute)) {
         return -22;
     }
     if (!paging_user_range_valid(address, sizeof(uint32_t),
@@ -3606,8 +4142,40 @@ static int64_t user_linux_futex(struct user_process *process,
         }
         return (int64_t)woken;
     }
+    uint64_t deadline = 0; /* 0: no timeout */
     if (frame->r10 != 0) {
-        return -38;
+        if (!paging_user_range_valid((uintptr_t)frame->r10,
+                                     sizeof(struct linux_timespec), false,
+                                     false)) {
+            return -14;
+        }
+        const struct linux_timespec *time =
+            (const struct linux_timespec *)(uintptr_t)frame->r10;
+        if (time->seconds < 0 || time->nanoseconds < 0
+            || time->nanoseconds >= 1000000000) {
+            return -22;
+        }
+        uint64_t wait = (uint64_t)time->seconds * 1000000000ULL
+            + (uint64_t)time->nanoseconds;
+        if (absolute) {
+            uint64_t seconds;
+            uint64_t nanoseconds;
+            if ((operation & LINUX_FUTEX_CLOCK_REALTIME) != 0) {
+                user_wall_time(&seconds, &nanoseconds);
+            } else {
+                timer_monotonic_time(&seconds, &nanoseconds);
+            }
+            uint64_t now = seconds * 1000000000ULL + nanoseconds;
+            wait = wait > now ? wait - now : 0;
+        }
+        if (wait > 30ULL * 24 * 3600 * 1000000000ULL) {
+            wait = 30ULL * 24 * 3600 * 1000000000ULL;
+        }
+        /* At least one tick, so a short wait still sleeps. */
+        deadline = timer_ticks() + wait / 10000000ULL + 1;
+        if (wait == 0) {
+            deadline = timer_ticks();
+        }
     }
 
     uint64_t flags;
@@ -3625,8 +4193,16 @@ static int64_t user_linux_futex(struct user_process *process,
         }
         return -11;
     }
+    if (deadline != 0 && timer_ticks() >= deadline) {
+        if ((flags & (1u << 9)) != 0) {
+            __asm__ volatile ("sti" : : : "memory");
+        }
+        return -110; /* ETIMEDOUT */
+    }
     queue->waiters++;
-    bool blocked = scheduler_block_current_locked(queue);
+    size_t woken_before = queue->woken;
+    bool blocked = scheduler_block_current_until_locked(queue, deadline);
+    bool woken = queue->woken != woken_before;
     queue->waiters--;
     if (queue->waiters == 0) {
         *queue = (struct user_futex_queue) {0};
@@ -3634,7 +4210,10 @@ static int64_t user_linux_futex(struct user_process *process,
     if ((flags & (1u << 9)) != 0) {
         __asm__ volatile ("sti" : : : "memory");
     }
-    return blocked ? 0 : -11;
+    if (!blocked) {
+        return -11;
+    }
+    return woken || deadline == 0 ? 0 : -110;
 }
 
 static int64_t user_linux_clone_thread(struct user_process *process,
@@ -3685,6 +4264,7 @@ static int64_t user_linux_clone_thread(struct user_process *process,
         .clear_child_tid = (frame->rdi & LINUX_CLONE_CHILD_CLEARTID) != 0
             ? child_tid : 0,
         .signal_mask = parent->signal_mask,
+        .gs_base = scheduler_user_gs_base(),
         .frame = *frame,
     };
     job->frame.rax = 0;
@@ -3737,7 +4317,7 @@ static int64_t user_linux_fork(struct user_process *parent,
         if (!parent->descriptors[i].used) {
             continue;
         }
-        uint8_t file_slot = parent->descriptors[i].file_slot;
+        uint16_t file_slot = parent->descriptors[i].file_slot;
         if (file_slot >= USER_OPEN_FILE_CAPACITY
             || !open_files[file_slot].used
             || open_files[file_slot].references == UINT32_MAX) {
@@ -3795,7 +4375,12 @@ static int64_t user_linux_fork(struct user_process *parent,
             ? user_mmap_chunk(child, chunk) : NULL;
         for (size_t i = 0; cloned && i < USER_MMAP_CHUNK_PAGES; i++) {
             destination[i].flags = source[i].flags;
-            if (source[i].page != 0) {
+            if (source[i].page != 0
+                && (source[i].flags & USER_MMAP_SHARED_PAGE) != 0) {
+                destination[i].page = source[i].page;
+                user_shared_pages[USER_MMAP_SHARE_ENTRY(source[i].flags)]
+                    .users++;
+            } else if (source[i].page != 0) {
                 cloned = user_clone_page_array(&source[i].page, 1,
                                                &destination[i].page);
             }
@@ -3834,6 +4419,7 @@ static int64_t user_linux_fork(struct user_process *parent,
         .fork_stack_pointer = user_stack,
         .fork_frame = *frame,
         .fork_signal_mask = user_current_thread(parent)->signal_mask,
+        .fork_gs_base = scheduler_user_gs_base(),
         .state = USER_CHILD_RUNNING,
         .started = true,
     };
@@ -4102,7 +4688,7 @@ static int64_t user_linux_execve(struct user_process *process,
                 || (entering_confinement
                     && open_files[process->descriptors[i].file_slot].kind
                            == USER_OPEN_FILE_VFS))) {
-            uint8_t slot = process->descriptors[i].file_slot;
+            uint16_t slot = process->descriptors[i].file_slot;
             if (user_close_descriptor(process, i) != 0
                 && entering_confinement
                 && open_files[slot].kind == USER_OPEN_FILE_VFS) {
@@ -4126,6 +4712,12 @@ static int64_t user_linux_execve(struct user_process *process,
         .flags = 0x202,
         .fs_base = 0,
     };
+    scheduler_set_user_gs_base(0);
+    struct user_thread *exec_thread = user_current_thread(process);
+    if (exec_thread != NULL) {
+        exec_thread->alt_stack = 0;
+        exec_thread->alt_stack_size = 0;
+    }
     scheduler_reset_fpu_state();
     scheduler_linux_syscall_set_user_stack(initial_stack);
     return 0;
@@ -4861,6 +5453,7 @@ static bool user_opos_window(struct user_process *process,
  * interrupt) ends them with EINTR.
  */
 #define LINUX_AF_UNSPEC 0
+#define LINUX_AF_UNIX 1
 #define LINUX_AF_INET 2
 #define LINUX_SOCK_STREAM 1
 #define LINUX_SOCK_DGRAM 2
@@ -4877,7 +5470,8 @@ static bool user_opos_window(struct user_process *process,
 #define LINUX_POLLERR 0x008
 #define LINUX_POLLHUP 0x010
 #define LINUX_POLLNVAL 0x020
-#define USER_POLL_MAX 64
+/* As Linux: up to RLIMIT_NOFILE entries (wineserver polls all its clients). */
+#define USER_POLL_MAX USER_DESCRIPTOR_CAPACITY
 #define USER_UDP_MAX 1472
 
 enum user_socket_state {
@@ -4993,12 +5587,18 @@ static int64_t user_install_file(struct user_process *process,
     process->descriptors[descriptor] = (struct user_descriptor){
         .used = true,
         .close_on_exec = close_on_exec,
-        .file_slot = (uint8_t)slot,
+        .file_slot = (uint16_t)slot,
     };
     return (int64_t)descriptor;
 }
 
+static void user_unix_release(struct user_file_descriptor *file);
+
 static void user_socket_release(struct user_file_descriptor *file) {
+    if (file->socket_family == LINUX_AF_UNIX) {
+        user_unix_release(file);
+        return;
+    }
     if (file->socket_handle < 0) {
         return;
     }
@@ -5047,9 +5647,807 @@ static int64_t user_tcp_settle(struct user_file_descriptor *file) {
     return 0;
 }
 
+/*
+ * AF_UNIX stream sockets (Wine's wineserver and its clients). A
+ * connection is two pipes, one each way: an open file holds the reader
+ * of its receive pipe and the writer of its send pipe. Names that bind
+ * gives live in a table, not on the disk (FAT has no socket files):
+ * stat reports them as sockets and unlink removes them. SCM_RIGHTS
+ * files ride in their pipe's queue, each with the stream position of
+ * its message's first byte; a read stops before the next such message,
+ * so they arrive with the right bytes. Datagram and seqpacket sockets,
+ * abstract names and credentials are not implemented.
+ */
+#define LINUX_POLLRDHUP 0x2000
+#define LINUX_SCM_RIGHTS 1
+#define LINUX_MSG_CTRUNC 0x8
+#define LINUX_MSG_CMSG_CLOEXEC 0x40000000
+#define USER_UNIX_LISTENERS 16
+#define USER_UNIX_BACKLOG 8
+
+struct user_unix_listener {
+    bool used;
+    bool listening;
+    uint8_t pending_count;
+    /* Accepted ends waiting: their receive and send pipe. */
+    uint16_t pending[USER_UNIX_BACKLOG][2];
+    size_t path_length; /* 0: the name was unlinked */
+    char path[USER_FILE_PATH_CAPACITY];
+};
+
+static struct user_unix_listener unix_listeners[USER_UNIX_LISTENERS];
+
+/* Drops one reference to an open file that no descriptor names. */
+static void user_release_file_slot(uint16_t slot) {
+    struct user_file_descriptor *file = &open_files[slot];
+    if (slot >= USER_OPEN_FILE_CAPACITY || !file->used
+        || file->references == 0) {
+        return;
+    }
+    if (file->references == 1) {
+        (void)user_close_open_file(file);
+    }
+    file->references--;
+    if (file->references == 0) {
+        *file = (struct user_file_descriptor){0};
+    }
+}
+
+static void user_unix_release_rights(const struct user_pipe_rights *rights) {
+    for (uint8_t i = 0; i < rights->count; i++) {
+        user_release_file_slot(rights->slots[i]);
+    }
+}
+
+/* Drops the reader or writer of a pipe; the last one frees it and the
+   files still in flight in it. */
+static void user_unix_pipe_put(uint16_t slot, bool reader) {
+    if (slot >= USER_PIPE_CAPACITY || !pipes[slot].used) {
+        return;
+    }
+    struct user_pipe *pipe = &pipes[slot];
+    if (reader && pipe->readers != 0) {
+        pipe->readers--;
+    } else if (!reader && pipe->writers != 0) {
+        pipe->writers--;
+    }
+    scheduler_wake_event(pipe);
+    if (pipe->readers != 0 || pipe->writers != 0) {
+        return;
+    }
+    uint8_t count = pipe->rights_count;
+    struct user_pipe_rights rights[USER_PIPE_RIGHTS];
+    for (uint8_t i = 0; i < count; i++) {
+        rights[i] = pipe->rights[i];
+    }
+    *pipe = (struct user_pipe){0};
+    for (uint8_t i = 0; i < count; i++) {
+        user_unix_release_rights(&rights[i]);
+    }
+}
+
+/* Drops one end of a connection: its receive and send pipe. */
+static void user_unix_drop_end(uint16_t receive, uint16_t send) {
+    user_unix_pipe_put(receive, true);
+    user_unix_pipe_put(send, false);
+}
+
+/* Two new pipes, each with one reader and one writer: one end of the
+   connection receives on first and sends on second, the other end the
+   other way round. */
+static bool user_unix_pipes(uint16_t *first, uint16_t *second) {
+    uint16_t found[2];
+    size_t count = 0;
+    for (size_t i = 0; i < USER_PIPE_CAPACITY && count < 2; i++) {
+        if (!pipes[i].used) {
+            found[count++] = (uint16_t)i;
+        }
+    }
+    if (count < 2) {
+        return false;
+    }
+    for (size_t i = 0; i < 2; i++) {
+        pipes[found[i]] = (struct user_pipe){0};
+        pipes[found[i]].used = true;
+        pipes[found[i]].readers = 1;
+        pipes[found[i]].writers = 1;
+    }
+    *first = found[0];
+    *second = found[1];
+    return true;
+}
+
+static int64_t user_unix_install(struct user_process *process,
+                                 uint16_t receive, uint16_t send,
+                                 uint64_t flags) {
+    struct user_file_descriptor file = {
+        .kind = USER_OPEN_FILE_SOCKET,
+        .readable = true,
+        .writable = true,
+        .nonblocking = (flags & LINUX_SOCK_NONBLOCK) != 0,
+        .socket_type = LINUX_SOCK_STREAM,
+        .socket_state = USER_SOCKET_CONNECTED,
+        .socket_handle = -1,
+        .socket_family = LINUX_AF_UNIX,
+        .pipe_slot = receive,
+        .pipe_send_slot = send,
+    };
+    return user_install_file(process, &file,
+                             (flags & LINUX_SOCK_CLOEXEC) != 0);
+}
+
+/* Gives an open file that already counts this reference a descriptor. */
+static int64_t user_install_slot(struct user_process *process, uint16_t slot,
+                                 bool close_on_exec) {
+    for (size_t descriptor = USER_FIRST_FILE_DESCRIPTOR;
+         descriptor < USER_DESCRIPTOR_CAPACITY; descriptor++) {
+        if (!process->descriptors[descriptor].used) {
+            process->descriptors[descriptor] = (struct user_descriptor){
+                .used = true,
+                .close_on_exec = close_on_exec,
+                .file_slot = slot,
+            };
+            return (int64_t)descriptor;
+        }
+    }
+    return -24;
+}
+
+static int64_t user_unix_socket(struct user_process *process, uint64_t type,
+                                uint64_t protocol) {
+    if ((type & 0xff) != LINUX_SOCK_STREAM
+        || (type & ~(0xffull | LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC))
+               != 0) {
+        return -94; /* ESOCKTNOSUPPORT */
+    }
+    if (protocol != 0) {
+        return -93;
+    }
+    struct user_file_descriptor file = {
+        .kind = USER_OPEN_FILE_SOCKET,
+        .readable = true,
+        .writable = true,
+        .nonblocking = (type & LINUX_SOCK_NONBLOCK) != 0,
+        .socket_type = LINUX_SOCK_STREAM,
+        .socket_state = USER_SOCKET_NEW,
+        .socket_handle = -1,
+        .socket_family = LINUX_AF_UNIX,
+    };
+    return user_install_file(process, &file,
+                             (type & LINUX_SOCK_CLOEXEC) != 0);
+}
+
+static int64_t user_linux_socketpair(struct user_process *process,
+                                     uint64_t domain, uint64_t type,
+                                     uint64_t protocol, uintptr_t pair) {
+    if (domain != LINUX_AF_UNIX) {
+        return -97;
+    }
+    if ((type & 0xff) != LINUX_SOCK_STREAM
+        || (type & ~(0xffull | LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC))
+               != 0) {
+        return -94;
+    }
+    if (protocol != 0) {
+        return -93;
+    }
+    if (!paging_user_range_valid(pair, 2 * sizeof(int32_t), true, false)) {
+        return -14;
+    }
+    uint16_t first;
+    uint16_t second;
+    if (!user_unix_pipes(&first, &second)) {
+        return -23; /* ENFILE */
+    }
+    int64_t a = user_unix_install(process, first, second, type);
+    if (a < 0) {
+        user_unix_drop_end(first, second);
+        user_unix_drop_end(second, first);
+        return a;
+    }
+    int64_t b = user_unix_install(process, second, first, type);
+    if (b < 0) {
+        (void)user_close_descriptor(process, (uint64_t)a);
+        user_unix_drop_end(second, first);
+        return b;
+    }
+    ((int32_t *)pair)[0] = (int32_t)a;
+    ((int32_t *)pair)[1] = (int32_t)b;
+    return 0;
+}
+
+static void user_unix_release(struct user_file_descriptor *file) {
+    if (file->unix_listener != 0) {
+        struct user_unix_listener *listener =
+            &unix_listeners[file->unix_listener - 1];
+        for (uint8_t i = 0; i < listener->pending_count; i++) {
+            user_unix_drop_end(listener->pending[i][0],
+                               listener->pending[i][1]);
+        }
+        scheduler_wake_event(listener);
+        *listener = (struct user_unix_listener){0};
+        file->unix_listener = 0;
+    }
+    if (file->socket_state == USER_SOCKET_CONNECTED) {
+        user_unix_pipe_put(file->pipe_slot, true);
+        if (!file->socket_write_shut) {
+            user_unix_pipe_put(file->pipe_send_slot, false);
+        }
+    }
+    file->socket_state = USER_SOCKET_NEW;
+}
+
+static struct user_unix_listener *user_unix_find(const char *path,
+                                                 size_t length) {
+    for (size_t i = 0; i < USER_UNIX_LISTENERS && length != 0; i++) {
+        struct user_unix_listener *listener = &unix_listeners[i];
+        if (listener->used && listener->path_length == length
+            && user_path_prefix_equal(path, length, listener->path,
+                                      length)) {
+            return listener;
+        }
+    }
+    return NULL;
+}
+
+/* stat of a bound name: 0, or -2 when no socket has that name. */
+static int64_t user_unix_stat(const char *path, size_t length,
+                              struct linux_stat *stat) {
+    struct user_unix_listener *listener = user_unix_find(path, length);
+    if (listener == NULL) {
+        return -2;
+    }
+    for (size_t i = 0; i < sizeof(*stat); i++) {
+        ((uint8_t *)stat)[i] = 0;
+    }
+    stat->device = 5;
+    stat->inode = 500 + (uint64_t)(listener - unix_listeners);
+    stat->link_count = 1;
+    stat->mode = 0140000 | 0755; /* S_IFSOCK */
+    stat->block_size = 4096;
+    return 0;
+}
+
+static bool user_unix_unlink(const char *path, size_t length) {
+    struct user_unix_listener *listener = user_unix_find(path, length);
+    if (listener == NULL) {
+        return false;
+    }
+    listener->path_length = 0;
+    return true;
+}
+
+/* The path in a sockaddr_un: sun_path must hold a NUL. */
+static int64_t user_unix_path(struct user_process *process,
+                              uintptr_t address, uint64_t length,
+                              char path[], size_t *path_length) {
+    if (address == 0) {
+        return -14;
+    }
+    if (length <= 2 || length > 110) {
+        return -22;
+    }
+    if (!paging_user_range_valid(address, length, false, false)) {
+        return -14;
+    }
+    const uint8_t *bytes = (const uint8_t *)address;
+    if ((bytes[0] | bytes[1] << 8) != LINUX_AF_UNIX) {
+        return -97;
+    }
+    bool terminated = false;
+    for (uint64_t i = 2; i < length && !terminated; i++) {
+        terminated = bytes[i] == 0;
+    }
+    if (bytes[2] == 0 || !terminated) {
+        return -22; /* abstract names are not implemented */
+    }
+    return user_resolve_file_path(process, LINUX_AT_FDCWD, address + 2,
+                                  path, path_length);
+}
+
+static int64_t user_unix_bind(struct user_process *process,
+                              uint64_t descriptor,
+                              struct user_file_descriptor *file,
+                              uintptr_t address, uint64_t length) {
+    char path[USER_FILE_PATH_CAPACITY];
+    size_t path_length;
+    int64_t error = user_unix_path(process, address, length, path,
+                                   &path_length);
+    if (error != 0) {
+        return error;
+    }
+    if (file->socket_state != USER_SOCKET_NEW || file->unix_listener != 0) {
+        return -22;
+    }
+    if (!user_path_allowed(process, path, path_length, PERMISSION_WRITE)) {
+        return -13;
+    }
+    struct vfs_metadata metadata;
+    if (user_unix_find(path, path_length) != NULL
+        || vfs_stat(path, path_length, &metadata)) {
+        return -98; /* EADDRINUSE */
+    }
+    for (size_t i = 0; i < USER_UNIX_LISTENERS; i++) {
+        struct user_unix_listener *listener = &unix_listeners[i];
+        if (listener->used) {
+            continue;
+        }
+        *listener = (struct user_unix_listener){.used = true};
+        for (size_t j = 0; j < path_length; j++) {
+            listener->path[j] = path[j];
+        }
+        listener->path_length = path_length;
+        file->unix_listener = (uint8_t)(i + 1);
+        (void)descriptor;
+        return 0;
+    }
+    return -105; /* ENOBUFS */
+}
+
+static int64_t user_unix_listen(struct user_file_descriptor *file) {
+    if (file->unix_listener == 0
+        || (file->socket_state != USER_SOCKET_NEW
+            && file->socket_state != USER_SOCKET_LISTENING)) {
+        return -22;
+    }
+    unix_listeners[file->unix_listener - 1].listening = true;
+    file->socket_state = USER_SOCKET_LISTENING;
+    return 0;
+}
+
+/* Writes an unnamed sockaddr_un (family only) when one is wanted. */
+static int64_t user_unix_write_name(uintptr_t address,
+                                    uintptr_t length_address) {
+    if (address == 0 || length_address == 0) {
+        return 0;
+    }
+    if (!paging_user_range_valid(length_address, 4, true, false)) {
+        return -14;
+    }
+    uint32_t capacity = *(uint32_t *)length_address;
+    if (capacity >= 2) {
+        if (!paging_user_range_valid(address, 2, true, false)) {
+            return -14;
+        }
+        ((uint8_t *)address)[0] = LINUX_AF_UNIX;
+        ((uint8_t *)address)[1] = 0;
+    }
+    *(uint32_t *)length_address = 2;
+    return 0;
+}
+
+/* Blocks until the event; false when the process is being killed. */
+static bool user_unix_block(void *event) {
+    uint64_t flags;
+    __asm__ volatile ("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    bool woke = scheduler_block_current_locked(event);
+    if ((flags & (1u << 9)) != 0) {
+        __asm__ volatile ("sti" : : : "memory");
+    }
+    return woke;
+}
+
+static int64_t user_unix_accept(struct user_process *process,
+                                uint64_t descriptor, uintptr_t address,
+                                uintptr_t length_address, uint64_t flags) {
+    int64_t error = 0;
+    for (;;) {
+        struct user_file_descriptor *file =
+            user_socket_file(process, descriptor, &error);
+        if (file == NULL) {
+            return error;
+        }
+        if (file->unix_listener == 0
+            || file->socket_state != USER_SOCKET_LISTENING) {
+            return -22;
+        }
+        struct user_unix_listener *listener =
+            &unix_listeners[file->unix_listener - 1];
+        if (listener->pending_count != 0) {
+            uint16_t receive = listener->pending[0][0];
+            uint16_t send = listener->pending[0][1];
+            listener->pending_count--;
+            for (uint8_t i = 0; i < listener->pending_count; i++) {
+                listener->pending[i][0] = listener->pending[i + 1][0];
+                listener->pending[i][1] = listener->pending[i + 1][1];
+            }
+            int64_t accepted = user_unix_install(process, receive, send,
+                                                 flags);
+            if (accepted < 0) {
+                user_unix_drop_end(receive, send);
+                return accepted;
+            }
+            (void)user_unix_write_name(address, length_address);
+            return accepted;
+        }
+        if (file->nonblocking) {
+            return -11;
+        }
+        if (!user_unix_block(listener)) {
+            return -4;
+        }
+    }
+}
+
+static int64_t user_unix_connect(struct user_process *process,
+                                 struct user_file_descriptor *file,
+                                 uintptr_t address, uint64_t length) {
+    char path[USER_FILE_PATH_CAPACITY];
+    size_t path_length;
+    int64_t error = user_unix_path(process, address, length, path,
+                                   &path_length);
+    if (error != 0) {
+        return error;
+    }
+    if (file->socket_state == USER_SOCKET_CONNECTED) {
+        return -106; /* EISCONN */
+    }
+    if (file->socket_state != USER_SOCKET_NEW) {
+        return -22;
+    }
+    /* Linux asks for write access to the socket file. */
+    if (!user_path_allowed(process, path, path_length, PERMISSION_WRITE)) {
+        return -13;
+    }
+    struct user_unix_listener *listener = user_unix_find(path, path_length);
+    if (listener == NULL || !listener->listening) {
+        struct vfs_metadata metadata;
+        return listener != NULL || vfs_stat(path, path_length, &metadata)
+            ? -111 : -2; /* ECONNREFUSED, ENOENT */
+    }
+    if (listener->pending_count == USER_UNIX_BACKLOG) {
+        return -11;
+    }
+    uint16_t receive;
+    uint16_t send;
+    if (!user_unix_pipes(&receive, &send)) {
+        return -105;
+    }
+    listener->pending[listener->pending_count][0] = send;
+    listener->pending[listener->pending_count][1] = receive;
+    listener->pending_count++;
+    file->pipe_slot = receive;
+    file->pipe_send_slot = send;
+    file->socket_state = USER_SOCKET_CONNECTED;
+    scheduler_wake_event(listener);
+    return 0;
+}
+
+/* Sends from user memory (or kernel memory when kernel_buffer); a
+   blocking send returns when all of it is in the pipe. */
+static int64_t user_unix_send(struct user_process *process,
+                              uint64_t descriptor, uintptr_t buffer,
+                              size_t length, bool nonblocking,
+                              bool kernel_buffer) {
+    size_t sent = 0;
+    for (;;) {
+        int64_t error = 0;
+        struct user_file_descriptor *file =
+            user_socket_file(process, descriptor, &error);
+        if (file == NULL) {
+            return sent != 0 ? (int64_t)sent : error;
+        }
+        if (file->socket_state != USER_SOCKET_CONNECTED) {
+            return sent != 0 ? (int64_t)sent : -107;
+        }
+        struct user_pipe *pipe = &pipes[file->pipe_send_slot];
+        if (file->socket_write_shut || pipe->readers == 0) {
+            return sent != 0 ? (int64_t)sent : -32; /* EPIPE */
+        }
+        if (sent == length) {
+            return (int64_t)sent;
+        }
+        size_t space = USER_PIPE_BUFFER_CAPACITY - pipe->size;
+        if (space != 0) {
+            size_t piece = length - sent < space ? length - sent : space;
+            if (!kernel_buffer
+                && !paging_user_range_valid(buffer + sent, piece, false,
+                                            false)) {
+                return sent != 0 ? (int64_t)sent : -14;
+            }
+            for (size_t i = 0; i < piece; i++) {
+                pipe->data[pipe->write_offset] =
+                    ((const uint8_t *)buffer)[sent + i];
+                pipe->write_offset =
+                    (pipe->write_offset + 1) % USER_PIPE_BUFFER_CAPACITY;
+            }
+            pipe->size += piece;
+            pipe->write_total += piece;
+            sent += piece;
+            scheduler_wake_event(pipe);
+            continue;
+        }
+        if (nonblocking) {
+            return sent != 0 ? (int64_t)sent : -11;
+        }
+        if (!user_unix_block(pipe)) {
+            return sent != 0 ? (int64_t)sent : -4;
+        }
+    }
+}
+
+/* Receives into user memory (or kernel memory when kernel_buffer). The
+   files given with the first byte read go to rights, or are closed when
+   rights is NULL (as read() does on Linux). */
+static int64_t user_unix_receive(struct user_process *process,
+                                 uint64_t descriptor, uintptr_t buffer,
+                                 size_t length, bool nonblocking,
+                                 bool kernel_buffer,
+                                 struct user_pipe_rights *rights) {
+    for (;;) {
+        int64_t error = 0;
+        struct user_file_descriptor *file =
+            user_socket_file(process, descriptor, &error);
+        if (file == NULL) {
+            return error;
+        }
+        if (file->socket_state != USER_SOCKET_CONNECTED) {
+            return file->socket_state == USER_SOCKET_LISTENING ? -22 : -107;
+        }
+        if (file->socket_read_shut || length == 0) {
+            return 0;
+        }
+        struct user_pipe *pipe = &pipes[file->pipe_slot];
+        if (pipe->size != 0) {
+            if (pipe->rights_count != 0
+                && pipe->rights[0].position <= pipe->read_total) {
+                pipe->rights_end = pipe->read_total + pipe->rights[0].length;
+                if (rights != NULL) {
+                    *rights = pipe->rights[0];
+                } else {
+                    user_unix_release_rights(&pipe->rights[0]);
+                }
+                pipe->rights_count--;
+                for (uint8_t i = 0; i < pipe->rights_count; i++) {
+                    pipe->rights[i] = pipe->rights[i + 1];
+                }
+            }
+            size_t piece = length < pipe->size ? length : pipe->size;
+            if (pipe->rights_end > pipe->read_total
+                && pipe->rights_end - pipe->read_total < piece) {
+                piece = (size_t)(pipe->rights_end - pipe->read_total);
+            }
+            if (pipe->rights_count != 0
+                && pipe->rights[0].position - pipe->read_total < piece) {
+                piece = (size_t)(pipe->rights[0].position - pipe->read_total);
+            }
+            if (!kernel_buffer
+                && !paging_user_range_valid(buffer, piece, true, false)) {
+                return -14;
+            }
+            for (size_t i = 0; i < piece; i++) {
+                ((uint8_t *)buffer)[i] = pipe->data[pipe->read_offset];
+                pipe->read_offset =
+                    (pipe->read_offset + 1) % USER_PIPE_BUFFER_CAPACITY;
+            }
+            pipe->size -= piece;
+            pipe->read_total += piece;
+            scheduler_wake_event(pipe);
+            return (int64_t)piece;
+        }
+        if (pipe->writers == 0) {
+            return 0;
+        }
+        if (nonblocking) {
+            return -11;
+        }
+        if (!user_unix_block(pipe)) {
+            return -4;
+        }
+    }
+}
+
+/* Descriptor 0, 1 or 2 still on the console becomes an open /dev/tty
+   (as dup makes it), so it can be passed with SCM_RIGHTS. false when
+   descriptor is not such a one or no open file is free. */
+static bool user_console_to_file(struct user_process *process,
+                                 int32_t descriptor) {
+    if (descriptor < 0 || descriptor >= USER_FIRST_FILE_DESCRIPTOR
+        || process->descriptors[descriptor].used
+        || process->descriptors[descriptor].closed) {
+        return false;
+    }
+    for (size_t i = 0; i < USER_OPEN_FILE_CAPACITY; i++) {
+        if (!open_files[i].used) {
+            open_files[i] = (struct user_file_descriptor) {
+                .used = true,
+                .references = 1,
+                .kind = USER_OPEN_FILE_DEVICE,
+                .readable = true,
+                .writable = true,
+                .device = USER_DEVICE_TTY,
+                .console_error = descriptor == 2,
+            };
+            process->descriptors[descriptor] = (struct user_descriptor) {
+                .used = true,
+                .file_slot = (uint16_t)i,
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
+/* sendmsg and recvmsg: the data, plus SCM_RIGHTS in the control data. */
+static int64_t user_unix_message(struct user_process *process,
+                                 struct linux_syscall_frame *frame,
+                                 struct user_file_descriptor *file,
+                                 bool send, uintptr_t message,
+                                 const struct linux_iovec *vector,
+                                 uint64_t count) {
+    bool nonblocking = file->nonblocking
+        || (frame->rdx & LINUX_MSG_DONTWAIT) != 0;
+    uintptr_t control = *(uint64_t *)(message + 32);
+    uint64_t control_length = *(uint64_t *)(message + 40);
+    if (control_length != 0
+        && (control == 0 || control_length > 4096
+            || !paging_user_range_valid(control, control_length, !send,
+                                        false))) {
+        return -14;
+    }
+    if (send) {
+        struct user_pipe_rights rights = {0};
+        uint64_t offset = 0;
+        while (offset + 16 <= control_length) {
+            uint64_t length = *(uint64_t *)(control + offset);
+            int32_t level = *(int32_t *)(control + offset + 8);
+            int32_t type = *(int32_t *)(control + offset + 12);
+            if (length < 16 || length > control_length - offset) {
+                user_unix_release_rights(&rights);
+                return -22;
+            }
+            for (uint64_t i = 0; level == LINUX_SOL_SOCKET
+                                 && type == LINUX_SCM_RIGHTS
+                                 && i < (length - 16) / 4; i++) {
+                int32_t passed = *(int32_t *)(control + offset + 16 + i * 4);
+                (void)user_console_to_file(process, passed);
+                struct user_file_descriptor *passed_file =
+                    passed >= 0 ? user_file_descriptor(process,
+                                                       (uint64_t)passed)
+                                : NULL;
+                if (passed_file == NULL
+                    || rights.count == USER_PIPE_RIGHTS_FILES) {
+                    user_unix_release_rights(&rights);
+                    return passed_file == NULL ? -9 : -109;
+                }
+                passed_file->references++;
+                rights.slots[rights.count++] =
+                    process->descriptors[passed].file_slot;
+            }
+            offset += (length + 7) & ~7ull;
+        }
+        struct user_pipe *pipe = NULL;
+        if (rights.count != 0) {
+            if (file->socket_state != USER_SOCKET_CONNECTED) {
+                user_unix_release_rights(&rights);
+                return -107;
+            }
+            pipe = &pipes[file->pipe_send_slot];
+            if (pipe->rights_count == USER_PIPE_RIGHTS) {
+                user_unix_release_rights(&rights);
+                return nonblocking ? -11 : -105;
+            }
+            rights.position = pipe->write_total;
+            for (uint64_t i = 0; i < count; i++) {
+                rights.length += vector[i].length;
+            }
+            pipe->rights[pipe->rights_count++] = rights;
+        }
+        int64_t total = 0;
+        int64_t sent = 0;
+        for (uint64_t i = 0; i < count; i++) {
+            if (vector[i].length == 0) {
+                continue;
+            }
+            sent = user_unix_send(process, frame->rdi, vector[i].base,
+                                  vector[i].length, nonblocking, false);
+            if (sent < 0) {
+                break;
+            }
+            total += sent;
+            if ((uint64_t)sent < vector[i].length) {
+                break;
+            }
+        }
+        if (pipe != NULL && total == 0 && pipe->used) {
+            /* Nothing went: take the files back out. */
+            for (uint8_t i = pipe->rights_count; i > 0; i--) {
+                if (pipe->rights[i - 1].position == rights.position
+                    && pipe->rights[i - 1].slots[0] == rights.slots[0]) {
+                    user_unix_release_rights(&pipe->rights[i - 1]);
+                    pipe->rights_count--;
+                    for (uint8_t j = i - 1; j < pipe->rights_count; j++) {
+                        pipe->rights[j] = pipe->rights[j + 1];
+                    }
+                    break;
+                }
+            }
+        }
+        return total != 0 || sent >= 0 ? total : sent;
+    }
+    /* A stream read fills the first non-empty piece. */
+    uint64_t i = 0;
+    while (i < count && vector[i].length == 0) {
+        i++;
+    }
+    struct user_pipe_rights rights = {0};
+    int64_t result = user_unix_receive(
+        process, frame->rdi, i < count ? vector[i].base : 0,
+        i < count ? vector[i].length : 0, nonblocking, false, &rights);
+    if (result < 0) {
+        return result;
+    }
+    uint32_t message_flags = 0;
+    uint64_t control_used = 0;
+    if (rights.count != 0) {
+        uint64_t fit = control_length < 16 ? 0 : (control_length - 16) / 4;
+        uint8_t given = 0;
+        for (uint8_t r = 0; r < rights.count; r++) {
+            int64_t installed = r < fit
+                ? user_install_slot(process, rights.slots[r],
+                                    (frame->rdx & LINUX_MSG_CMSG_CLOEXEC)
+                                        != 0)
+                : -24;
+            if (installed < 0) {
+                user_release_file_slot(rights.slots[r]);
+                message_flags |= LINUX_MSG_CTRUNC;
+                continue;
+            }
+            *(int32_t *)(control + 16 + given * 4) = (int32_t)installed;
+            given++;
+        }
+        if (given != 0) {
+            *(uint64_t *)control = 16 + (uint64_t)given * 4;
+            *(int32_t *)(control + 8) = LINUX_SOL_SOCKET;
+            *(int32_t *)(control + 12) = LINUX_SCM_RIGHTS;
+            control_used = (16 + (uint64_t)given * 4 + 7) & ~7ull;
+            if (control_used > control_length) {
+                control_used = control_length;
+            }
+        }
+    }
+    if (*(uint64_t *)message != 0) {
+        *(uint32_t *)(message + 8) = 0; /* the peer has no name */
+    }
+    *(uint64_t *)(message + 40) = control_used;
+    *(uint32_t *)(message + 48) = message_flags;
+    return result;
+}
+
+static uint32_t user_unix_events(const struct user_file_descriptor *file) {
+    if (file->unix_listener != 0) {
+        return unix_listeners[file->unix_listener - 1].pending_count != 0
+            ? LINUX_POLLIN : 0;
+    }
+    if (file->socket_state != USER_SOCKET_CONNECTED) {
+        return LINUX_POLLOUT | LINUX_POLLHUP;
+    }
+    const struct user_pipe *receive = &pipes[file->pipe_slot];
+    const struct user_pipe *send = &pipes[file->pipe_send_slot];
+    bool read_done = file->socket_read_shut || receive->writers == 0;
+    bool write_done = file->socket_write_shut || send->readers == 0;
+    uint32_t events = 0;
+    if (receive->size != 0 || read_done) {
+        events |= LINUX_POLLIN;
+    }
+    if (read_done) {
+        events |= LINUX_POLLRDHUP;
+    }
+    if (read_done && write_done) {
+        events |= LINUX_POLLHUP;
+    }
+    if (write_done || send->size < USER_PIPE_BUFFER_CAPACITY) {
+        events |= LINUX_POLLOUT;
+    }
+    return events;
+}
+
 static int64_t user_linux_socket(struct user_process *process,
                                  uint64_t domain, uint64_t type,
                                  uint64_t protocol) {
+    if (domain == LINUX_AF_UNIX) {
+        return user_unix_socket(process, type, protocol);
+    }
     if (domain != LINUX_AF_INET) {
         return -97; /* EAFNOSUPPORT */
     }
@@ -5088,6 +6486,9 @@ static int64_t user_linux_bind(struct user_process *process,
                                                          &error);
     if (file == NULL) {
         return error;
+    }
+    if (file->socket_family == LINUX_AF_UNIX) {
+        return user_unix_bind(process, descriptor, file, address, length);
     }
     uint8_t ip[4] = {0, 0, 0, 0};
     uint16_t port = 0;
@@ -5133,6 +6534,9 @@ static int64_t user_linux_listen(struct user_process *process,
     if (file->socket_type != LINUX_SOCK_STREAM) {
         return -95; /* EOPNOTSUPP */
     }
+    if (file->socket_family == LINUX_AF_UNIX) {
+        return user_unix_listen(file);
+    }
     if (file->socket_state == USER_SOCKET_LISTENING) {
         return 0;
     }
@@ -5165,6 +6569,10 @@ static int64_t user_linux_accept(struct user_process *process,
         || (flags & ~(uint64_t)(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC))
                != 0) {
         return -22;
+    }
+    if (file->socket_family == LINUX_AF_UNIX) {
+        return user_unix_accept(process, descriptor, address,
+                                length_address, flags);
     }
     int handle;
     for (;;) {
@@ -5220,6 +6628,9 @@ static int64_t user_linux_connect(struct user_process *process,
                                                          &error);
     if (file == NULL) {
         return error;
+    }
+    if (file->socket_family == LINUX_AF_UNIX) {
+        return user_unix_connect(process, file, address, length);
     }
     uint8_t ip[4] = {0, 0, 0, 0};
     uint16_t port = 0;
@@ -5311,6 +6722,10 @@ static int64_t user_socket_send(struct user_process *process,
         return -14;
     }
     bool nonblocking = file->nonblocking || (flags & LINUX_MSG_DONTWAIT);
+    if (file->socket_family == LINUX_AF_UNIX) {
+        return user_unix_send(process, descriptor, buffer, length,
+                              nonblocking, kernel_buffer);
+    }
     if (file->socket_type == LINUX_SOCK_DGRAM) {
         uint8_t ip[4];
         uint16_t port;
@@ -5408,6 +6823,10 @@ static int64_t user_socket_receive(struct user_process *process,
         return -95;
     }
     bool nonblocking = file->nonblocking || (flags & LINUX_MSG_DONTWAIT);
+    if (file->socket_family == LINUX_AF_UNIX) {
+        return user_unix_receive(process, descriptor, buffer, length,
+                                 nonblocking, kernel_buffer, NULL);
+    }
     for (;;) {
         if (!kernel_buffer && length != 0
             && !paging_user_range_valid(buffer, length, true, false)) {
@@ -5544,6 +6963,10 @@ static int64_t user_linux_message(struct user_process *process,
     if (file == NULL) {
         return error;
     }
+    if (file->socket_family == LINUX_AF_UNIX) {
+        return user_unix_message(process, frame, file, send, message,
+                                 vector, count);
+    }
     bool datagram = file->socket_type == LINUX_SOCK_DGRAM;
     uint8_t ip[4] = {0, 0, 0, 0};
     uint16_t port = 0;
@@ -5660,6 +7083,14 @@ static int64_t user_linux_shutdown(struct user_process *process,
     if (file->socket_state != USER_SOCKET_CONNECTED) {
         return -107;
     }
+    if (file->socket_family == LINUX_AF_UNIX) {
+        file->socket_read_shut |= how != 1;
+        if (how != 0 && !file->socket_write_shut) {
+            file->socket_write_shut = true;
+            user_unix_pipe_put(file->pipe_send_slot, false);
+        }
+        return 0;
+    }
     if (how != 1) {
         file->socket_read_shut = true;
     }
@@ -5678,6 +7109,12 @@ static int64_t user_linux_socket_name(struct user_process *process,
                                                          &error);
     if (file == NULL) {
         return error;
+    }
+    if (file->socket_family == LINUX_AF_UNIX) {
+        if (peer && file->socket_state != USER_SOCKET_CONNECTED) {
+            return -107;
+        }
+        return user_unix_write_name(address, length_address);
     }
     uint8_t ip[4] = {0, 0, 0, 0};
     uint16_t port = 0;
@@ -5789,6 +7226,9 @@ static uint32_t user_descriptor_events(struct user_process *process,
     }
     if (file->kind != USER_OPEN_FILE_SOCKET) {
         return LINUX_POLLIN | LINUX_POLLOUT;
+    }
+    if (file->socket_family == LINUX_AF_UNIX) {
+        return user_unix_events(file);
     }
     if (file->socket_type == LINUX_SOCK_DGRAM) {
         return LINUX_POLLOUT
@@ -6081,8 +7521,9 @@ static bool user_linux_socket_syscall(struct user_process *process,
                                         (uintptr_t)frame->rsi,
                                         (uintptr_t)frame->rdx, number == 52);
         break;
-    case 53: /* socketpair: AF_UNIX only */
-        result = -97;
+    case 53:
+        result = user_linux_socketpair(process, frame->rdi, frame->rsi,
+                                       frame->rdx, (uintptr_t)frame->r10);
         break;
     case 54: { /* setsockopt: accepted and ignored */
         int64_t error = 0;
@@ -6703,6 +8144,7 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                 const struct linux_signal_action *requested =
                     (const struct linux_signal_action *)action_address;
                 const uint64_t supported = LINUX_SA_RESTORER
+                    | LINUX_SA_ONSTACK
                     | LINUX_SA_RESTART | LINUX_SA_NODEFER
                     | LINUX_SA_RESETHAND | LINUX_SA_SIGINFO;
                 if ((requested->flags & ~supported) != 0
@@ -6726,37 +8168,48 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
 
     if (number == 15) {
         struct user_thread *thread = user_current_thread(process);
-        uintptr_t signal_frame_address = scheduler_linux_syscall_user_stack();
-        if (thread == NULL
-            || !paging_user_range_valid(signal_frame_address,
-                    sizeof(struct user_signal_frame), false, false)) {
-            frame->rax = (uint64_t)(int64_t)-14;
+        if (thread == NULL || user_linux_signal_return(thread, frame) != 0) {
+            frame->rax = 128 + 11; /* a bad frame ends it, as SIGSEGV */
             return true;
         }
-        const struct user_signal_frame *signal_frame =
-            (const struct user_signal_frame *)signal_frame_address;
-        if (signal_frame->magic != USER_SIGNAL_FRAME_MAGIC
-            || !paging_user_range_valid(
-                (uintptr_t)signal_frame->registers.instruction_pointer,
-                1, false, true)
-            || signal_frame->stack_pointer < USER_APP_MIN_ADDRESS) {
-            frame->rax = (uint64_t)(int64_t)-22;
-            return true;
-        }
-        struct user_signal_frame restored = *signal_frame;
-        *frame = restored.registers;
-        thread->signal_mask = restored.signal_mask;
-        scheduler_linux_syscall_set_user_stack(restored.stack_pointer);
-        scheduler_restore_current_fpu(restored.fpu_state);
         return false;
     }
 
-    if (number == 200) {
-        uint64_t thread_id = frame->rdi;
-        uint64_t signal_number = frame->rsi;
+    if (number == 131) {
+        struct user_thread *thread = user_current_thread(process);
+        frame->rax = (uint64_t)(thread == NULL ? -22
+            : user_linux_sigaltstack(thread, (uintptr_t)frame->rdi,
+                                     (uintptr_t)frame->rsi));
+        return false;
+    }
+
+    /* umask: kept and reported; FAT has no permission bits to apply. */
+    if (number == 95) {
+        frame->rax = process->file_mode_mask;
+        process->file_mode_mask = (uint32_t)frame->rdi & 0777;
+        return false;
+    }
+
+    if (number == 200 || number == 234) {
+        uint64_t thread_id = number == 234 ? frame->rsi : frame->rdi;
+        uint64_t signal_number = number == 234 ? frame->rdx : frame->rsi;
+        /* tgkill may reach a thread of another process, under kill's
+           rules (user_may_signal). */
+        struct user_process *receiver = process;
+        if (number == 234 && frame->rdi != process->id) {
+            receiver = user_running_process(frame->rdi);
+            if (receiver == NULL) {
+                frame->rax = (uint64_t)(int64_t)-3;
+                return false;
+            }
+            if (!user_may_signal(process, receiver)) {
+                frame->rax = (uint64_t)(int64_t)-1;
+                return false;
+            }
+        }
         struct user_thread *target = NULL;
         for (size_t i = 0; i < SCHEDULER_TASK_CAPACITY; i++) {
-            if (user_threads[i].active && user_threads[i].process == process
+            if (user_threads[i].active && user_threads[i].process == receiver
                 && user_threads[i].id == thread_id) {
                 target = &user_threads[i];
                 break;
@@ -6932,7 +8385,7 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
     if (number == 4 || number == 6) {
         frame->rax = (uint64_t)user_linux_stat_path(
             process, LINUX_AT_FDCWD, (uintptr_t)frame->rdi,
-            (uintptr_t)frame->rsi);
+            (uintptr_t)frame->rsi, number == 4);
         return false;
     }
 
@@ -7326,12 +8779,79 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
     }
 
     if (number == 262) {
-        if ((frame->r10 & ~(uint64_t)0x100) != 0) {
+        if ((frame->r10 & ~(uint64_t)LINUX_AT_SYMLINK_NOFOLLOW) != 0) {
             frame->rax = (uint64_t)(int64_t)-22;
         } else {
             frame->rax = (uint64_t)user_linux_stat_path(
                 process, (int64_t)frame->rdi, (uintptr_t)frame->rsi,
-                (uintptr_t)frame->rdx);
+                (uintptr_t)frame->rdx,
+                (frame->r10 & LINUX_AT_SYMLINK_NOFOLLOW) == 0);
+        }
+        return false;
+    }
+
+    /* getrusage: OPOS does not count CPU time or faults per process
+       yet, so every field is 0. */
+    if (number == 98) {
+        int64_t who = (int64_t)frame->rdi;
+        if (who != 0 && who != -1 && who != 1) {
+            frame->rax = (uint64_t)(int64_t)-22;
+        } else if (!paging_user_range_valid((uintptr_t)frame->rsi, 144, true,
+                                            false)) {
+            frame->rax = (uint64_t)(int64_t)-14;
+        } else {
+            for (size_t i = 0; i < 144; i++) {
+                ((uint8_t *)(uintptr_t)frame->rsi)[i] = 0;
+            }
+            frame->rax = 0;
+        }
+        return false;
+    }
+
+    /* utime, utimes, futimesat, utimensat: FAT keeps no times OPOS
+       reports, so these check the file (or descriptor) and change
+       nothing. Wine sets times on every file it installs. */
+    if (number == 132 || number == 235 || number == 261 || number == 280) {
+        int64_t directory = LINUX_AT_FDCWD;
+        uintptr_t path_address = (uintptr_t)frame->rdi;
+        bool follow = true;
+        if (number == 261 || number == 280) {
+            directory = (int64_t)frame->rdi;
+            path_address = (uintptr_t)frame->rsi;
+        }
+        if (number == 280) {
+            if ((frame->r10 & ~(uint64_t)LINUX_AT_SYMLINK_NOFOLLOW) != 0) {
+                frame->rax = (uint64_t)(int64_t)-22;
+                return false;
+            }
+            follow = (frame->r10 & LINUX_AT_SYMLINK_NOFOLLOW) == 0;
+        }
+        if (number == 280 && path_address == 0) {
+            /* futimens: the descriptor itself. */
+            frame->rax = directory >= 0 && directory <= 2
+                    && !process->descriptors[directory].used
+                    && !process->descriptors[directory].closed
+                ? 0
+                : user_file_descriptor(process, (uint64_t)directory) != NULL
+                    ? 0 : (uint64_t)(int64_t)-9;
+            return false;
+        }
+        char path[USER_FILE_PATH_CAPACITY];
+        size_t path_length;
+        int64_t copied = user_resolve_path(process, directory, path_address,
+                                           path, &path_length, follow);
+        struct vfs_metadata metadata;
+        if (copied != 0) {
+            frame->rax = (uint64_t)copied;
+        } else if (user_device_for_path(path, path_length)
+                   != USER_DEVICE_NONE) {
+            frame->rax = 0;
+        } else if (!user_path_allowed(process, path, path_length,
+                                      PERMISSION_WRITE)) {
+            frame->rax = (uint64_t)(int64_t)-13;
+        } else {
+            frame->rax = vfs_stat(path, path_length, &metadata)
+                ? 0 : (uint64_t)(int64_t)-2;
         }
         return false;
     }
@@ -7357,6 +8877,26 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
     if (number == 80) {
         frame->rax = (uint64_t)user_linux_change_directory(
             process, LINUX_AT_FDCWD, (uintptr_t)frame->rdi);
+        return false;
+    }
+
+    if (number == 81) {
+        frame->rax = (uint64_t)user_linux_change_directory_to(process,
+                                                              frame->rdi);
+        return false;
+    }
+
+    if (number == 137) {
+        frame->rax = (uint64_t)user_linux_statfs(
+            process, (uintptr_t)frame->rdi, (uintptr_t)frame->rsi);
+        return false;
+    }
+
+    if (number == 138) {
+        frame->rax = (uint64_t)(user_file_descriptor(process, frame->rdi)
+                                    != NULL
+                                ? user_fill_statfs((uintptr_t)frame->rsi)
+                                : -9);
         return false;
     }
 
@@ -7425,9 +8965,56 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
         return false;
     }
 
-    /* readlink and readlinkat. FAT has no symbolic links, so a path that
-       exists is not a link (EINVAL); /proc/self/exe names the program
-       file, which musl's dynamic linker reads to expand $ORIGIN. */
+    /* setxattr ... fremovexattr: FAT keeps no extended attributes, so
+       ENOTSUP, as Linux answers on such file systems (Wine then keeps
+       DOS attributes without them). */
+    if (number >= 188 && number <= 199) {
+        frame->rax = (uint64_t)(int64_t)-95;
+        return false;
+    }
+
+    /* symlink and symlinkat: a Cygwin-style link file (vfs_create_link).
+       The target is stored as given, unresolved. */
+    if (number == 88 || number == 266) {
+        uintptr_t target_address = (uintptr_t)frame->rdi;
+        int64_t directory = number == 266 ? (int64_t)frame->rsi
+                                          : LINUX_AT_FDCWD;
+        uintptr_t link_address = number == 266 ? (uintptr_t)frame->rdx
+                                               : (uintptr_t)frame->rsi;
+        char target[USER_FILE_PATH_CAPACITY];
+        size_t target_length;
+        char path[USER_FILE_PATH_CAPACITY];
+        size_t path_length;
+        int64_t result = user_copy_file_path(target_address, target,
+                                             &target_length);
+        if (result == 0 && target_length > VFS_LINK_TARGET_MAX) {
+            result = -36;
+        }
+        if (result == 0) {
+            result = user_resolve_path(process, directory, link_address,
+                                       path, &path_length, false);
+        }
+        struct vfs_metadata metadata;
+        if (result != 0) {
+        } else if (!user_path_allowed(process, path, path_length,
+                                      PERMISSION_WRITE)) {
+            result = -13;
+        } else if (vfs_stat(path, path_length, &metadata)) {
+            result = -17;
+        } else if (vfs_path_read_only(path, path_length)) {
+            result = -30;
+        } else if (!vfs_create_link(path, path_length, target,
+                                    target_length)) {
+            result = -2;
+        }
+        frame->rax = (uint64_t)result;
+        return false;
+    }
+
+    /* readlink and readlinkat: a link's target (vfs_read_link); a path
+       that exists but is not a link gives EINVAL. /proc/self/exe names
+       the program file, which musl's dynamic linker reads to expand
+       $ORIGIN. */
     if (number == 89 || number == 267) {
         int64_t directory = number == 267 ? (int64_t)frame->rdi : -100;
         uintptr_t path_address = number == 267 ? (uintptr_t)frame->rsi
@@ -7438,9 +9025,9 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                                      : (int64_t)frame->rdx;
         char path[USER_FILE_PATH_CAPACITY];
         size_t path_length = 0;
-        int64_t resolved = user_resolve_file_path(process, directory,
-                                                  path_address, path,
-                                                  &path_length);
+        int64_t resolved = user_resolve_path(process, directory,
+                                             path_address, path,
+                                             &path_length, false);
         static const char self_exe[] = "/proc/self/exe";
         bool is_self = resolved == 0
             && path_length == sizeof(self_exe) - 1;
@@ -7460,12 +9047,28 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
         } else if (size <= 0 || is_proc_dir) {
             frame->rax = (uint64_t)(int64_t)-22;
         } else if (!is_self) {
-            frame->rax = (uint64_t)(int64_t)(
-                !user_path_allowed(process, path, path_length,
+            char target[VFS_LINK_TARGET_MAX + 1];
+            size_t target_length;
+            if (!user_path_allowed(process, path, path_length,
                                    PERMISSION_READ)
-                    && !user_path_leads_to_own(process, path, path_length)
-                ? -13
-                : vfs_stat(path, path_length, &metadata) ? -22 : -2);
+                && !user_path_leads_to_own(process, path, path_length)) {
+                frame->rax = (uint64_t)(int64_t)-13;
+            } else if (vfs_read_link(path, path_length, target,
+                                     sizeof(target), &target_length)) {
+                size_t copied = target_length < (size_t)size
+                    ? target_length : (size_t)size;
+                if (!paging_user_range_valid(buffer, copied, true, false)) {
+                    frame->rax = (uint64_t)(int64_t)-14;
+                } else {
+                    for (size_t i = 0; i < copied; i++) {
+                        ((char *)buffer)[i] = target[i];
+                    }
+                    frame->rax = copied;
+                }
+            } else {
+                frame->rax = (uint64_t)(int64_t)(
+                    vfs_stat(path, path_length, &metadata) ? -22 : -2);
+            }
         } else if (process->exe_path_length == 0) {
             frame->rax = (uint64_t)(int64_t)-2;
         } else {
@@ -7879,6 +9482,22 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             }
             *(uint64_t *)(uintptr_t)frame->rsi = frame->fs_base;
             frame->rax = 0;
+        } else if (frame->rdi == LINUX_ARCH_SET_GS) {
+            /* Wine keeps each thread's TEB there. */
+            if (frame->rsi >= USER_ADDRESS_LIMIT) {
+                frame->rax = (uint64_t)(int64_t)-1; /* EPERM, as Linux */
+                return false;
+            }
+            scheduler_set_user_gs_base(frame->rsi);
+            frame->rax = 0;
+        } else if (frame->rdi == LINUX_ARCH_GET_GS) {
+            if (!paging_user_range_valid((uintptr_t)frame->rsi,
+                                         sizeof(uint64_t), true, false)) {
+                frame->rax = (uint64_t)(int64_t)-14;
+                return false;
+            }
+            *(uint64_t *)(uintptr_t)frame->rsi = scheduler_user_gs_base();
+            frame->rax = 0;
         } else {
             frame->rax = (uint64_t)(int64_t)-22;
         }
@@ -7982,11 +9601,13 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             || (frame->rdx & (USER_PROT_WRITE | USER_PROT_EXEC))
                 == (USER_PROT_WRITE | USER_PROT_EXEC)
             || (frame->r10 & ~(uint64_t)(USER_MMAP_PRIVATE
+                                         | USER_MMAP_SHARED
                                          | USER_MMAP_ANONYMOUS
                                          | USER_MMAP_FIXED
                                          | USER_MMAP_FIXED_NOREPLACE
                                          | USER_MMAP_NO_EFFECT)) != 0
-            || (frame->r10 & USER_MMAP_PRIVATE) == 0
+            || ((frame->r10 & 3) != USER_MMAP_PRIVATE
+                && (frame->r10 & 3) != USER_MMAP_SHARED)
             /* As on Linux, an anonymous mapping ignores fd and offset:
                Wine's preloader passes fd -1 as a 32-bit int. */
             || (anonymous && (frame->rdx & USER_PROT_EXEC) != 0)
@@ -8013,7 +9634,10 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                 frame->rax = (uint64_t)(int64_t)-19;
                 return false;
             }
-            if (!mapped_file->readable) {
+            if (!mapped_file->readable
+                || ((frame->r10 & 3) == USER_MMAP_SHARED
+                    && (frame->rdx & USER_PROT_WRITE) != 0
+                    && !mapped_file->writable)) {
                 frame->rax = (uint64_t)(int64_t)-13;
                 return false;
             }
@@ -8102,6 +9726,83 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             mapping_flags = PAGING_USER | PAGING_NO_EXECUTE;
         }
         size_t mapped_pages = 0;
+        if ((frame->r10 & 3) == USER_MMAP_SHARED) {
+            size_t share = user_share_for(mapped_file);
+            uint64_t file_page = anonymous ? 0 : frame->r9 / PAGE_SIZE;
+            for (; share != USER_SHARES && mapped_pages < page_count;
+                 mapped_pages++) {
+                size_t entry;
+                uint64_t physical_page = user_shared_get(
+                    (uint8_t)share, file_page + mapped_pages,
+                    (frame->rdx & USER_PROT_WRITE) != 0, &entry);
+                if (physical_page == 0) {
+                    break;
+                }
+                uintptr_t virtual_address = USER_MMAP_BASE
+                    + (first_page + mapped_pages) * PAGE_SIZE;
+                if (mapping_flags != USER_MMAP_RESERVED
+                    && !paging_map_page(virtual_address, physical_page,
+                                        mapping_flags)) {
+                    (void)user_shared_put(entry);
+                    break;
+                }
+                user_mmap_set(process, first_page + mapped_pages,
+                              physical_page,
+                              mapping_flags | USER_MMAP_SHARED_PAGE
+                                  | ((uint64_t)entry << 32));
+            }
+            if (share != USER_SHARES) {
+                user_share_drop_if_empty((uint8_t)share);
+            }
+            if (mapped_pages != page_count) {
+                bool rolled_back = release_mmap_pages(process, first_page,
+                                                      mapped_pages);
+                user_mmap_trim(process, first_page, page_count);
+                frame->rax = rolled_back ? (uint64_t)(int64_t)-12
+                                         : (uint64_t)(int64_t)-5;
+                return false;
+            }
+            frame->rax = USER_MMAP_BASE + first_page * PAGE_SIZE;
+            return false;
+        }
+        if ((frame->r10 & 3) != USER_MMAP_SHARED && mapped_file != NULL
+            && mapped_file->share != 0) {
+            /* MAP_PRIVATE of a file that is MAP_SHARED elsewhere: its
+               shared pages, copied on the first write. */
+            size_t share = mapped_file->share - 1u;
+            uint64_t file_page = frame->r9 / PAGE_SIZE;
+            for (; mapped_pages < page_count; mapped_pages++) {
+                size_t entry;
+                uint64_t physical_page = user_shared_get(
+                    (uint8_t)share, file_page + mapped_pages, false, &entry);
+                if (physical_page == 0) {
+                    break;
+                }
+                uint64_t raw = mapping_flags | USER_MMAP_SHARED_PAGE
+                    | USER_MMAP_COPY_ON_WRITE | ((uint64_t)entry << 32);
+                if (mapping_flags != USER_MMAP_RESERVED
+                    && !paging_map_page(USER_MMAP_BASE
+                                            + (first_page + mapped_pages)
+                                                * PAGE_SIZE,
+                                        physical_page,
+                                        user_mmap_paging_flags(raw))) {
+                    (void)user_shared_put(entry);
+                    break;
+                }
+                user_mmap_set(process, first_page + mapped_pages,
+                              physical_page, raw);
+            }
+            if (mapped_pages != page_count) {
+                bool rolled_back = release_mmap_pages(process, first_page,
+                                                      mapped_pages);
+                user_mmap_trim(process, first_page, page_count);
+                frame->rax = rolled_back ? (uint64_t)(int64_t)-12
+                                         : (uint64_t)(int64_t)-5;
+                return false;
+            }
+            frame->rax = USER_MMAP_BASE + first_page * PAGE_SIZE;
+            return false;
+        }
         if (mapping_flags == USER_MMAP_RESERVED && mapped_file == NULL) {
             /* Anonymous PROT_NONE: reserved without memory, so large
                reservations (Wine's, MAP_NORESERVE) cost only entries. */
@@ -8275,7 +9976,8 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
         }
         for (size_t i = 0; target != first && i < old_pages; i++) {
             uint64_t physical_page = user_mmap_page(process, first + i);
-            uint64_t page_flags = user_mmap_flags(process, first + i);
+            uint64_t page_flags = user_mmap_paging_flags(
+                user_mmap_raw_flags(process, first + i));
             if (page_flags != USER_MMAP_RESERVED
                 && (!paging_unmap_page(USER_MMAP_BASE + (first + i) * PAGE_SIZE,
                                        NULL)
@@ -8285,7 +9987,8 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                 frame->rax = (uint64_t)(int64_t)-5;
                 return false;
             }
-            user_mmap_set(process, target + i, physical_page, page_flags);
+            user_mmap_set(process, target + i, physical_page,
+                          user_mmap_raw_flags(process, first + i));
             user_mmap_set(process, first + i, 0, 0);
         }
         if (target != first) {
@@ -8428,6 +10131,10 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
             bool changed;
             uint64_t page_flags = user_mmap_flags(process, i);
             uint64_t physical_page = user_mmap_page(process, i);
+            uint64_t share_bits = user_mmap_raw_flags(process, i)
+                & USER_MMAP_SHARE_BITS;
+            uint64_t paging_flags = user_mmap_paging_flags(flags
+                                                           | share_bits);
             if (physical_page == 0 && flags != USER_MMAP_RESERVED) {
                 /* Reserved without memory: a zeroed page now. */
                 physical_page = user_mmap_zeroed_page();
@@ -8440,15 +10147,54 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
                 changed = page_flags == USER_MMAP_RESERVED
                     || paging_unmap_page(address, NULL);
             } else if (page_flags == USER_MMAP_RESERVED) {
-                changed = paging_map_page(address, physical_page, flags);
+                changed = paging_map_page(address, physical_page,
+                                          paging_flags);
             } else {
-                changed = paging_protect_range(address, 1, flags);
+                changed = paging_protect_range(address, 1, paging_flags);
             }
             if (!changed) {
                 frame->rax = (uint64_t)(int64_t)-12;
                 return false;
             }
-            user_mmap_set(process, i, physical_page, flags);
+            if ((share_bits & USER_MMAP_SHARED_PAGE) != 0
+                && (share_bits & USER_MMAP_COPY_ON_WRITE) == 0
+                && (flags & PAGING_WRITABLE) != 0) {
+                user_shared_pages[USER_MMAP_SHARE_ENTRY(share_bits)].written
+                    = true;
+            }
+            user_mmap_set(process, i, physical_page, flags | share_bits);
+        }
+        frame->rax = 0;
+        return false;
+    }
+
+    /* msync: shared pages go back to their file now. */
+    if (number == 26) {
+        uintptr_t address = (uintptr_t)frame->rdi;
+        uint64_t length = frame->rsi;
+        const uint64_t area_end = USER_MMAP_BASE
+            + USER_MMAP_MAX_PAGES * PAGE_SIZE;
+        if ((address & (PAGE_SIZE - 1)) != 0 || (frame->rdx & ~7ull) != 0) {
+            frame->rax = (uint64_t)(int64_t)-22;
+            return false;
+        }
+        if (address < USER_MMAP_BASE || address >= area_end
+            || length > area_end - address) {
+            frame->rax = (uint64_t)(int64_t)-12;
+            return false;
+        }
+        size_t first = (address - USER_MMAP_BASE) / PAGE_SIZE;
+        size_t count = (size_t)((length + PAGE_SIZE - 1) / PAGE_SIZE);
+        for (size_t i = first; i < first + count; i++) {
+            if (!user_mmap_used(process, i)) {
+                frame->rax = (uint64_t)(int64_t)-12;
+                return false;
+            }
+            uint64_t raw = user_mmap_raw_flags(process, i);
+            if ((raw & USER_MMAP_SHARED_PAGE) != 0) {
+                user_shared_write_back(
+                    &user_shared_pages[USER_MMAP_SHARE_ENTRY(raw)]);
+            }
         }
         frame->rax = 0;
         return false;
@@ -8519,6 +10265,359 @@ bool user_linux_return_check(void *saved_registers, bool exiting) {
     return false;
 }
 
+/*
+ * Linux signal frames (struct rt_sigframe): the restorer's address, a
+ * ucontext_t with every register (uc_mcontext), the old mask and the
+ * alternate stack, then siginfo_t, and the FPU state (fxsave) the
+ * context points at. rt_sigreturn restores all of it, changes included
+ * (Wine edits contexts to turn faults into Windows exceptions), and
+ * returns through iretq, as sysret would lose rcx and r11.
+ */
+#define LINUX_UCONTEXT_FRAME_SIZE 304 /* to uc_sigmask (8 bytes) included */
+#define LINUX_UC_STACK 16
+#define LINUX_UC_GREGS 40
+#define LINUX_UC_FPREGS 224
+#define LINUX_UC_SIGMASK 296
+#define LINUX_FPSTATE_SIZE 512
+#define LINUX_SS_ONSTACK 1
+#define LINUX_SS_DISABLE 2
+#define LINUX_SS_AUTODISARM (1u << 31)
+#define LINUX_MINSIGSTKSZ 2048
+#define USER_USER_CODE_SELECTOR 0x43
+#define USER_USER_DATA_SELECTOR 0x3b
+
+/* In gregs order (REG_R8 ... REG_EFL). */
+struct user_register_set {
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, rflags;
+};
+
+/* What exception_common saves (struct exception_frame follows it). */
+struct user_interrupt_registers {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rcx, rax;
+};
+
+static bool user_on_alt_stack(const struct user_thread *thread,
+                              uintptr_t stack) {
+    return thread->alt_stack_size != 0 && stack >= thread->alt_stack
+        && stack - thread->alt_stack < thread->alt_stack_size;
+}
+
+/*
+ * Builds the frame for signal_number on the thread's stack (or its
+ * alternate one with SA_ONSTACK) from regs, and points regs at the
+ * handler. false when the frame does not fit: the caller then ends the
+ * process, as Linux does.
+ */
+static bool user_signal_setup(struct user_thread *thread,
+                              uint64_t signal_number,
+                              const struct linux_signal_action *action,
+                              struct user_register_set *regs,
+                              const uint8_t info[LINUX_SIGINFO_SIZE],
+                              uint64_t trap, uint64_t error, uint64_t cr2,
+                              uint64_t old_mask) {
+    bool on_alt = user_on_alt_stack(thread, regs->rsp);
+    uintptr_t top = regs->rsp - LINUX_SIGNAL_RED_ZONE_SIZE;
+    if ((action->flags & LINUX_SA_ONSTACK) != 0
+        && thread->alt_stack_size != 0 && !on_alt) {
+        top = thread->alt_stack + thread->alt_stack_size;
+    }
+    const size_t below = sizeof(uint64_t) + LINUX_UCONTEXT_FRAME_SIZE
+        + LINUX_SIGINFO_SIZE;
+    if (top < LINUX_FPSTATE_SIZE + below + 128 || top > USER_ADDRESS_LIMIT) {
+        return false;
+    }
+    uintptr_t fpstate = (top - LINUX_FPSTATE_SIZE) & ~(uintptr_t)63;
+    /* At the handler's first instruction rsp + 8 is 16-aligned. */
+    uintptr_t frame = ((fpstate - below) & ~(uintptr_t)15) - 8;
+    if (!paging_user_range_valid(frame, top - frame, true, false)) {
+        return false;
+    }
+    uintptr_t context = frame + sizeof(uint64_t);
+    uintptr_t info_address = context + LINUX_UCONTEXT_FRAME_SIZE;
+
+    static uint8_t fpu[SCHEDULER_FPU_STATE_SIZE] __attribute__((aligned(16)));
+    scheduler_save_current_fpu(fpu);
+    for (size_t i = 0; i < LINUX_FPSTATE_SIZE; i++) {
+        ((uint8_t *)fpstate)[i] = fpu[i];
+    }
+    for (size_t i = 0; i < below; i++) {
+        ((uint8_t *)frame)[i] = 0;
+    }
+    *(uint64_t *)frame = action->restorer;
+    *(uint64_t *)(context + LINUX_UC_STACK) = thread->alt_stack;
+    *(uint32_t *)(context + LINUX_UC_STACK + 8) =
+        thread->alt_stack_size == 0 ? LINUX_SS_DISABLE
+        : on_alt ? LINUX_SS_ONSTACK : 0;
+    *(uint64_t *)(context + LINUX_UC_STACK + 16) = thread->alt_stack_size;
+    uint64_t *gregs = (uint64_t *)(context + LINUX_UC_GREGS);
+    const uint64_t *values = (const uint64_t *)regs;
+    for (size_t i = 0; i < 18; i++) {
+        gregs[i] = values[i];
+    }
+    gregs[18] = USER_USER_CODE_SELECTOR
+        | (uint64_t)USER_USER_DATA_SELECTOR << 48; /* cs, gs, fs, ss */
+    gregs[19] = error;
+    gregs[20] = trap;
+    gregs[21] = old_mask;
+    gregs[22] = cr2;
+    *(uint64_t *)(context + LINUX_UC_FPREGS) = fpstate;
+    *(uint64_t *)(context + LINUX_UC_SIGMASK) = old_mask;
+    for (size_t i = 0; i < LINUX_SIGINFO_SIZE; i++) {
+        ((uint8_t *)info_address)[i] = info[i];
+    }
+
+    regs->rsp = frame;
+    regs->rip = action->handler;
+    regs->rdi = signal_number;
+    regs->rsi = info_address;
+    regs->rdx = context;
+    regs->rax = 0;
+    regs->rflags &= ~(uint64_t)0x10500; /* TF, DF, RF */
+    return true;
+}
+
+/* The handler's mask, and SA_RESETHAND. */
+static void user_signal_entered(struct user_process *process,
+                                struct user_thread *thread,
+                                uint64_t signal_index,
+                                const struct linux_signal_action *action) {
+    thread->signal_mask |= action->mask;
+    if ((action->flags & LINUX_SA_NODEFER) == 0) {
+        thread->signal_mask |= 1ULL << signal_index;
+    }
+    thread->signal_mask &= ~((1ULL << (LINUX_SIGKILL - 1))
+                             | (1ULL << (LINUX_SIGSTOP - 1)));
+    if ((action->flags & LINUX_SA_RESETHAND) != 0) {
+        process->signal_actions[signal_index] =
+            (struct linux_signal_action) {0};
+    }
+}
+
+/* A syscall's registers: rcx and r11 hold rip and rflags after it. */
+static void user_syscall_registers(const struct linux_syscall_frame *frame,
+                                   struct user_register_set *regs) {
+    *regs = (struct user_register_set) {
+        .r8 = frame->r8, .r9 = frame->r9, .r10 = frame->r10,
+        .r11 = frame->flags, .r12 = frame->r12, .r13 = frame->r13,
+        .r14 = frame->r14, .r15 = frame->r15, .rdi = frame->rdi,
+        .rsi = frame->rsi, .rbp = frame->rbp, .rbx = frame->rbx,
+        .rdx = frame->rdx, .rax = frame->rax,
+        .rcx = frame->instruction_pointer,
+        .rsp = scheduler_linux_syscall_user_stack(),
+        .rip = frame->instruction_pointer, .rflags = frame->flags,
+    };
+}
+
+/* Returns from the syscall into regs, all of them (through iretq). */
+static void user_syscall_set_registers(struct user_thread *thread,
+                                       struct linux_syscall_frame *frame,
+                                       const struct user_register_set *regs) {
+    frame->r8 = regs->r8;
+    frame->r9 = regs->r9;
+    frame->r10 = regs->r10;
+    frame->r12 = regs->r12;
+    frame->r13 = regs->r13;
+    frame->r14 = regs->r14;
+    frame->r15 = regs->r15;
+    frame->rdi = regs->rdi;
+    frame->rsi = regs->rsi;
+    frame->rbp = regs->rbp;
+    frame->rbx = regs->rbx;
+    frame->rdx = regs->rdx;
+    frame->rax = regs->rax;
+    frame->instruction_pointer = regs->rip;
+    frame->flags = regs->rflags;
+    scheduler_linux_syscall_set_user_stack(regs->rsp);
+    thread->full_return = true;
+    thread->full = (struct user_full_return) {
+        .rsp = regs->rsp,
+        .rcx = regs->rcx,
+        .r11 = regs->r11,
+    };
+}
+
+/* Called on the way out of every syscall: the iretq frame when this one
+   returns with all registers, else NULL (sysret). */
+void *user_linux_full_return_block(void *saved_registers) {
+    struct linux_syscall_frame *frame = saved_registers;
+    struct user_thread *thread =
+        user_current_thread(scheduler_current_context());
+    if (thread == NULL || !thread->full_return) {
+        return NULL;
+    }
+    thread->full_return = false;
+    thread->full.rip = frame->instruction_pointer;
+    thread->full.cs = USER_USER_CODE_SELECTOR;
+    thread->full.rflags = frame->flags;
+    thread->full.rsp = scheduler_linux_syscall_user_stack();
+    thread->full.ss = USER_USER_DATA_SELECTOR;
+    return &thread->full;
+}
+
+/* rt_sigreturn: the context the handler left at rsp. */
+static int64_t user_linux_signal_return(struct user_thread *thread,
+                                        struct linux_syscall_frame *frame) {
+    uintptr_t context = scheduler_linux_syscall_user_stack();
+    if (!paging_user_range_valid(context, LINUX_UCONTEXT_FRAME_SIZE, false,
+                                 false)) {
+        return -14;
+    }
+    struct user_register_set regs;
+    uint64_t *values = (uint64_t *)&regs;
+    const uint64_t *gregs = (const uint64_t *)(context + LINUX_UC_GREGS);
+    for (size_t i = 0; i < 18; i++) {
+        values[i] = gregs[i];
+    }
+    if (regs.rip >= USER_ADDRESS_LIMIT || regs.rsp >= USER_ADDRESS_LIMIT) {
+        return -14;
+    }
+    regs.rflags = (regs.rflags & USER_RFLAGS_ALLOWED) | USER_RFLAGS_FORCED;
+    uintptr_t fpstate = *(const uint64_t *)(context + LINUX_UC_FPREGS);
+    if (fpstate != 0) {
+        if (!paging_user_range_valid(fpstate, LINUX_FPSTATE_SIZE, false,
+                                     false)) {
+            return -14;
+        }
+        static uint8_t fpu[SCHEDULER_FPU_STATE_SIZE]
+            __attribute__((aligned(16)));
+        static uint8_t current[SCHEDULER_FPU_STATE_SIZE]
+            __attribute__((aligned(16)));
+        for (size_t i = 0; i < LINUX_FPSTATE_SIZE; i++) {
+            fpu[i] = ((const uint8_t *)fpstate)[i];
+        }
+        /* fxrstor faults on reserved MXCSR bits: keep only valid ones. */
+        scheduler_save_current_fpu(current);
+        uint32_t mask = *(uint32_t *)(current + 28);
+        *(uint32_t *)(fpu + 24) &= mask != 0 ? mask : 0xffbf;
+        *(uint32_t *)(fpu + 28) = *(uint32_t *)(current + 28);
+        scheduler_restore_current_fpu(fpu);
+    }
+    thread->signal_mask = *(const uint64_t *)(context + LINUX_UC_SIGMASK)
+        & ~((1ULL << (LINUX_SIGKILL - 1)) | (1ULL << (LINUX_SIGSTOP - 1)));
+    user_syscall_set_registers(thread, frame, &regs);
+    return 0;
+}
+
+/* sigaltstack */
+static int64_t user_linux_sigaltstack(struct user_thread *thread,
+                                      uintptr_t new_address,
+                                      uintptr_t old_address) {
+    bool on_alt = user_on_alt_stack(thread,
+                                    scheduler_linux_syscall_user_stack());
+    if (old_address != 0) {
+        if (!paging_user_range_valid(old_address, 24, true, false)) {
+            return -14;
+        }
+        *(uint64_t *)old_address = thread->alt_stack;
+        *(uint32_t *)(old_address + 8) = thread->alt_stack_size == 0
+            ? LINUX_SS_DISABLE : on_alt ? LINUX_SS_ONSTACK : 0;
+        *(uint32_t *)(old_address + 12) = 0;
+        *(uint64_t *)(old_address + 16) = thread->alt_stack_size;
+    }
+    if (new_address == 0) {
+        return 0;
+    }
+    if (!paging_user_range_valid(new_address, 24, false, false)) {
+        return -14;
+    }
+    uintptr_t stack = *(const uint64_t *)new_address;
+    uint32_t flags = *(const uint32_t *)(new_address + 8);
+    uint64_t size = *(const uint64_t *)(new_address + 16);
+    if (on_alt) {
+        return -1; /* EPERM */
+    }
+    if ((flags & LINUX_SS_DISABLE) != 0) {
+        thread->alt_stack = 0;
+        thread->alt_stack_size = 0;
+        return 0;
+    }
+    if ((flags & ~LINUX_SS_AUTODISARM) != 0) {
+        return -22;
+    }
+    if (size < LINUX_MINSIGSTKSZ) {
+        return -12;
+    }
+    if (stack >= USER_ADDRESS_LIMIT || size > USER_ADDRESS_LIMIT - stack) {
+        return -14;
+    }
+    thread->alt_stack = stack;
+    thread->alt_stack_size = (size_t)size;
+    return 0;
+}
+
+/*
+ * A CPU exception in a Linux program: the signal Linux sends for it,
+ * delivered to the program's handler. false when there is none (no
+ * handler, or the signal is blocked): the program ends, as before.
+ */
+bool user_exception_signal(uint64_t vector, uint64_t error,
+                           void *saved_frame, void *saved_registers) {
+    struct exception_frame *frame = saved_frame;
+    struct user_interrupt_registers *saved = saved_registers;
+    struct user_process *process = scheduler_current_context();
+    struct user_thread *thread = user_current_thread(process);
+    if (process == NULL || thread == NULL || frame == NULL || saved == NULL
+        || !process->elf_image || process->kill_requested) {
+        return false;
+    }
+    uint64_t signal_number = 0;
+    int32_t code = 0x80; /* SI_KERNEL */
+    uint64_t address = frame->instruction_pointer;
+    uint64_t cr2 = 0;
+    switch (vector) {
+    case 0: signal_number = 8; code = 1; break;          /* FPE_INTDIV */
+    case 1: signal_number = 5; code = 2; break;          /* TRAP_TRACE */
+    case 3: signal_number = 5; break;
+    case 4: case 5: case 13: signal_number = 11; address = 0; break;
+    case 6: signal_number = 4; code = 2; break;          /* ILL_ILLOPN */
+    case 12: signal_number = 7; address = 0; break;      /* SIGBUS */
+    case 14:
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        signal_number = 11;
+        code = (error & 1) != 0 ? 2 : 1;  /* SEGV_ACCERR, SEGV_MAPERR */
+        address = cr2;
+        break;
+    case 16: case 19: signal_number = 8; code = 0; break;
+    case 17: signal_number = 7; code = 1; break;         /* BUS_ADRALN */
+    default: return false;
+    }
+    uint64_t signal_index = signal_number - 1;
+    struct linux_signal_action action = process->signal_actions[signal_index];
+    if (action.handler <= LINUX_SIG_IGN
+        || (thread->signal_mask & (1ULL << signal_index)) != 0) {
+        return false;
+    }
+    struct user_register_set regs = {
+        .r8 = saved->r8, .r9 = saved->r9, .r10 = saved->r10,
+        .r11 = saved->r11, .r12 = saved->r12, .r13 = saved->r13,
+        .r14 = saved->r14, .r15 = saved->r15, .rdi = saved->rdi,
+        .rsi = saved->rsi, .rbp = saved->rbp, .rbx = saved->rbx,
+        .rdx = saved->rdx, .rax = saved->rax, .rcx = saved->rcx,
+        .rsp = frame->stack_pointer, .rip = frame->instruction_pointer,
+        .rflags = frame->flags,
+    };
+    uint8_t info[LINUX_SIGINFO_SIZE] = {0};
+    *(int32_t *)info = (int32_t)signal_number;
+    *(int32_t *)(info + 8) = code;
+    *(uint64_t *)(info + 16) = address;
+    uint64_t old_mask = thread->signal_mask;
+    if (!user_signal_setup(thread, signal_number, &action, &regs, info,
+                           vector, error, cr2, old_mask)) {
+        return false;
+    }
+    user_signal_entered(process, thread, signal_index, &action);
+    saved->rdi = regs.rdi;
+    saved->rsi = regs.rsi;
+    saved->rdx = regs.rdx;
+    saved->rax = regs.rax;
+    frame->instruction_pointer = regs.rip;
+    frame->stack_pointer = regs.rsp;
+    frame->flags = (regs.rflags & USER_RFLAGS_ALLOWED) | USER_RFLAGS_FORCED;
+    return true;
+}
+
 static bool user_signal_default_ignored(uint64_t signal_number) {
     return signal_number == LINUX_SIGCHLD || signal_number == LINUX_SIGCONT
         || signal_number == LINUX_SIGURG || signal_number == LINUX_SIGWINCH;
@@ -8568,64 +10667,26 @@ bool user_linux_signal_deliver(void *saved_registers) {
             return true;
         }
 
-        bool with_info = (action.flags & LINUX_SA_SIGINFO) != 0;
-        size_t info_size = with_info
-            ? LINUX_SIGINFO_SIZE + LINUX_UCONTEXT_SIZE : 0;
-        uintptr_t previous_stack = scheduler_linux_syscall_user_stack();
-        if (previous_stack < LINUX_SIGNAL_RED_ZONE_SIZE
-                + sizeof(struct user_signal_frame) + info_size
-                + sizeof(uint64_t)) {
+        uint8_t info[LINUX_SIGINFO_SIZE] = {0};
+        *(int32_t *)info = (int32_t)signal_number; /* si_code SI_USER */
+        uint64_t old_mask = thread->suspend_restore ? thread->suspend_mask
+                                                    : thread->signal_mask;
+        struct user_register_set regs;
+        user_syscall_registers(frame, &regs);
+        if (thread->full_return) {
+            /* rt_sigreturn just set them: a second signal keeps them. */
+            regs.rcx = thread->full.rcx;
+            regs.r11 = thread->full.r11;
+        }
+        if (!user_signal_setup(thread, signal_number, &action, &regs, info,
+                               0, 0, 0, old_mask)) {
             frame->rax = 128 + signal_number;
             return true;
         }
-        /* siginfo_t and the context area sit above OPOS's frame, which
-           rt_sigreturn finds right above the restorer's return address. */
-        uintptr_t info_address =
-            (previous_stack - LINUX_SIGNAL_RED_ZONE_SIZE - info_size)
-            & ~(uintptr_t)15;
-        uintptr_t signal_frame_address =
-            (info_address - sizeof(struct user_signal_frame))
-            & ~(uintptr_t)15;
-        uintptr_t handler_stack = signal_frame_address - sizeof(uint64_t);
-        if (!paging_user_range_valid(handler_stack,
-                info_address + info_size - handler_stack, true, false)) {
-            frame->rax = 128 + signal_number;
-            return true;
-        }
-        if (with_info) {
-            uint8_t *info = (uint8_t *)info_address;
-            for (size_t i = 0; i < info_size; i++) {
-                info[i] = 0;
-            }
-            *(int32_t *)info = (int32_t)signal_number; /* si_signo */
-        }
-
-        struct user_signal_frame *signal_frame =
-            (struct user_signal_frame *)signal_frame_address;
-        *signal_frame = (struct user_signal_frame) {
-            .magic = USER_SIGNAL_FRAME_MAGIC,
-            .registers = *frame,
-            .stack_pointer = previous_stack,
-            .signal_mask = thread->suspend_restore ? thread->suspend_mask
-                                                   : thread->signal_mask,
-        };
         thread->suspend_restore = false;
-        scheduler_save_current_fpu(signal_frame->fpu_state);
-        *(uintptr_t *)handler_stack = action.restorer;
-        thread->signal_mask |= action.mask;
-        if ((action.flags & LINUX_SA_NODEFER) == 0) {
-            thread->signal_mask |= signal_bit;
-        }
-        if ((action.flags & LINUX_SA_RESETHAND) != 0) {
-            process->signal_actions[signal_index] =
-                (struct linux_signal_action) {0};
-        }
-        frame->rdi = signal_number;
-        frame->rsi = with_info ? info_address : 0;
-        frame->rdx = with_info ? info_address + LINUX_SIGINFO_SIZE : 0;
-        frame->rax = 0;
-        frame->instruction_pointer = action.handler;
-        scheduler_linux_syscall_set_user_stack(handler_stack);
+        user_signal_entered(process, thread, signal_index, &action);
+        (void)signal_bit;
+        user_syscall_set_registers(thread, frame, &regs);
         return false;
     }
 }
@@ -9178,6 +11239,7 @@ static bool user_process_run_image(enum user_program program,
     };
     scheduler_set_current_context(process);
     scheduler_set_user_fs_base(0);
+    scheduler_set_user_gs_base(0);
     scheduler_reset_fpu_state();
     uint64_t status = user_enter(entry_point, initial_stack);
     return user_finish_process(process, status, kernel_address_space,
@@ -9335,8 +11397,60 @@ static struct user_process *user_running_process(uint64_t process_id) {
 }
 
 /*
- * kill. A process may signal itself and the processes it started (fork
- * or spawn, at any depth); others give EPERM. Each process is its own
+ * Processes of one program: the same account and the same private
+ * folder. They can already change each other's files, so they may
+ * signal each other too (wineserver signals the Wine processes it
+ * serves, which it did not start).
+ */
+static bool user_same_program(const struct user_process *a,
+                              const struct user_process *b) {
+    const struct permission_identity *x = &a->identity;
+    const struct permission_identity *y = &b->identity;
+    if (x->account != y->account || !x->confined || !y->confined
+        || x->private_path[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(x->private_path); i++) {
+        if (x->private_path[i] != y->private_path[i]) {
+            return false;
+        }
+        if (x->private_path[i] == '\0') {
+            return true;
+        }
+    }
+    return true;
+}
+
+/* True when sender may signal the running process receiver: itself, a
+   process it started (at any depth), or one of the same program. */
+static bool user_may_signal(const struct user_process *sender,
+                            const struct user_process *receiver) {
+    if (sender == receiver || user_same_program(sender, receiver)) {
+        return true;
+    }
+    uint64_t id = receiver->id;
+    for (size_t depth = 0; depth < SCHEDULER_TASK_CAPACITY; depth++) {
+        size_t i = 0;
+        while (i < SCHEDULER_TASK_CAPACITY - 1
+               && !(child_jobs[i].state == USER_CHILD_RUNNING
+                    && child_jobs[i].process_id == id)) {
+            i++;
+        }
+        if (i == SCHEDULER_TASK_CAPACITY - 1) {
+            return false;
+        }
+        id = child_jobs[i].parent_process_id;
+        if (id == sender->id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * kill. A process may signal itself, the processes it started (fork
+ * or spawn, at any depth) and those of the same program
+ * (user_same_program); others give EPERM. Each process is its own
  * process group, so -pid means pid; 0 means the caller and its
  * descendants, -1 only the descendants. With no job control, the stop
  * signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) are accepted and do
@@ -9374,7 +11488,22 @@ static int64_t user_linux_kill(struct user_process *process,
             }
         }
         if (found == tree_count) {
-            return user_running_process((uint64_t)target) != NULL ? -1 : -3;
+            struct user_process *receiver =
+                user_running_process((uint64_t)target);
+            if (receiver == NULL) {
+                return -3;
+            }
+            if (!user_same_program(process, receiver)) {
+                return -1;
+            }
+            if (signal_number == LINUX_SIGKILL) {
+                (void)user_process_kill(receiver->id);
+            } else if (signal_number != 0 && signal_number != 19
+                       && signal_number != 20 && signal_number != 21
+                       && signal_number != 22) {
+                (void)user_process_signal_one(receiver, signal_number);
+            }
+            return 0;
         }
         first = found;
         end = found + 1;
@@ -9573,6 +11702,7 @@ static void user_child_worker(void *argument) {
             };
             scheduler_set_current_context(process);
             scheduler_set_user_fs_base(job->fork_frame.fs_base);
+            scheduler_set_user_gs_base(job->fork_gs_base);
             uint64_t status = user_linux_resume(&job->fork_frame,
                                                  job->fork_stack_pointer);
             started = user_finish_process(process, status,
@@ -9637,6 +11767,7 @@ static void user_thread_worker(void *argument) {
         };
         scheduler_set_current_context(job->process);
         scheduler_set_user_fs_base(job->frame.fs_base);
+        scheduler_set_user_gs_base(job->gs_base);
         (void)user_linux_resume(&job->frame, job->stack_pointer);
     }
 

@@ -991,7 +991,19 @@ static bool paging_self_test(void) {
 
 void exception_handler(uint64_t vector, uint64_t error_code,
                        uint64_t instruction_pointer, uint64_t code_segment,
-                       void *exception_frame) {
+                       void *exception_frame, void *registers) {
+    if ((code_segment & 3) == 3 && vector == 14 && (error_code & 3) == 3) {
+        uint64_t fault_address;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(fault_address));
+        if (user_copy_on_write(fault_address)) {
+            return;
+        }
+    }
+    if ((code_segment & 3) == 3
+        && user_exception_signal(vector, error_code, exception_frame,
+                                 registers)) {
+        return;
+    }
     if ((code_segment & 3) == 3 && user_exception_dispatch(vector, exception_frame)) {
         console_set_text_style(CONSOLE_TEXT_ERROR);
         console_write_string("OPOS: isolated user exception\nVECTOR 0x");
@@ -1245,6 +1257,7 @@ void kmain(void) {
         halt();
     }
     console_write_string("OPOS: page-table map, translate, and unmap ready\n");
+    paging_set_write_fault_handler(user_copy_on_write);
     console_write_string("OPOS: isolated process address spaces ready\n");
 
     pci_initialize();

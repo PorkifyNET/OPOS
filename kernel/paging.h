@@ -28,6 +28,9 @@ bool paging_protect_range(uintptr_t virtual_address, size_t page_count,
                           uint64_t flags);
 bool paging_unmap_page(uintptr_t virtual_address, uint64_t *physical_address);
 bool paging_translate(uintptr_t virtual_address, uint64_t *physical_address);
+/* Called for a user page that is present but not writable when a write
+   is checked (copy-on-write); true when it is writable now. */
+void paging_set_write_fault_handler(bool (*handler)(uintptr_t address));
 bool paging_user_range_valid(uintptr_t virtual_address, size_t length, bool writable,
                              bool executable);
 

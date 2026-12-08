@@ -2144,6 +2144,12 @@ static const uint8_t lfn_character_offsets[LFN_CHARACTERS_PER_ENTRY] = {
     1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30,
 };
 
+/* Characters Windows forbids in names; stored as U+F000 + character. */
+static bool fat16_reserved_character(char c) {
+    return c == '<' || c == '>' || c == ':' || c == '"' || c == '\\'
+        || c == '|' || c == '?' || c == '*';
+}
+
 static uint8_t lfn_checksum(const uint8_t short_name[11]) {
     uint8_t sum = 0;
     for (size_t i = 0; i < 11; i++) {
@@ -2274,6 +2280,10 @@ bool fat16_directory_next(uint32_t directory_cluster, size_t *cursor,
             for (size_t i = 0; i < limit && long_name[i] != 0
                  && length + 1 < name_capacity; i++) {
                 uint16_t c = long_name[i];
+                if (c >= 0xf000 && c <= 0xf07f
+                    && fat16_reserved_character((char)(c - 0xf000))) {
+                    c -= 0xf000;
+                }
                 name[length++] = c < ' ' || c > '~' ? '?' : (char)c;
             }
             name[length] = '\0';
@@ -2332,9 +2342,7 @@ bool fat16_long_name_valid(const char *name, size_t length) {
     }
     for (size_t i = 0; i < length; i++) {
         char c = name[i];
-        if (c < ' ' || c > '~' || c == '<' || c == '>' || c == ':'
-            || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?'
-            || c == '*') {
+        if (c < ' ' || c > '~' || c == '/') {
             return false;
         }
     }
@@ -2576,6 +2584,9 @@ static bool write_named_entries(uint32_t directory_cluster, const char *name,
             size_t at = (sequence - 1) * LFN_CHARACTERS_PER_ENTRY + i;
             uint16_t c = at < length ? (uint8_t)name[at]
                 : at == length ? 0 : 0xffff;
+            if (at < length && fat16_reserved_character(name[at])) {
+                c = (uint16_t)(0xf000 + c);
+            }
             write_le16(raw + lfn_character_offsets[i], c);
         }
         if (!write_raw_entry(directory_cluster, start + k, raw)) {
@@ -2682,6 +2693,25 @@ bool fat16_rename_named(struct fat16_node *source, uint32_t source_parent,
         return false;
     }
     *source = moved;
+    return true;
+}
+
+bool fat16_set_node_attributes(struct fat16_node *node, uint8_t attributes) {
+    if (node == NULL
+        || node->entry_offset > SECTOR_SIZE - FAT16_DIRECTORY_ENTRY_SIZE
+        || !directory_read_sector(node->entry_sector)) {
+        return false;
+    }
+    uint8_t *raw = directory_sector_buffer + node->entry_offset;
+    if (!names_equal(raw, node->name)) {
+        return false;
+    }
+    raw[11] = attributes;
+    if (!fat_write_sectors(node->entry_sector, 1, directory_sector_buffer)) {
+        return false;
+    }
+    cached_root_sector_valid = false;
+    node->attributes = attributes;
     return true;
 }
 

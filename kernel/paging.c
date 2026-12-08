@@ -481,6 +481,12 @@ static bool user_page_accessible(uintptr_t virtual_address, bool writable,
         && (!executable || (entry & PAGING_NO_EXECUTE) == 0);
 }
 
+static bool (*write_fault_handler)(uintptr_t address);
+
+void paging_set_write_fault_handler(bool (*handler)(uintptr_t address)) {
+    write_fault_handler = handler;
+}
+
 bool paging_user_range_valid(uintptr_t virtual_address, size_t length, bool writable,
                              bool executable) {
     if (length == 0) {
@@ -492,7 +498,11 @@ bool paging_user_range_valid(uintptr_t virtual_address, size_t length, bool writ
 
     uintptr_t last_address = virtual_address + length - 1;
     for (uintptr_t current = virtual_address;;) {
-        if (!user_page_accessible(current, writable, executable)) {
+        if (!user_page_accessible(current, writable, executable)
+            && (!writable || write_fault_handler == NULL
+                || !user_page_accessible(current, false, executable)
+                || !write_fault_handler(current)
+                || !user_page_accessible(current, writable, executable))) {
             return false;
         }
 

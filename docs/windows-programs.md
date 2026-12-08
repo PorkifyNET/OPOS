@@ -63,8 +63,64 @@ until `mprotect` makes them usable, and `munmap` of unmapped pages
 succeeds. `prctl` (157) answers `PR_SET_NAME`/`PR_GET_NAME`, anonymous
 `mmap` ignores its fd, and `clone(CLONE_VM | CLONE_VFORK)` (musl's
 `posix_spawn`) runs as a fork. Wine now gets through the preloader and
-`ntdll` and starts `wineserver`, which stops at `mkdir /tmp/.wine-1000`
-(the sandbox gives no `/tmp`) and `sock_check_pollhup()`.
+`ntdll` and starts `wineserver`.
+
+Gap 3 is closed too (2026-12-08): `AF_UNIX` stream sockets with
+`SCM_RIGHTS`, a private `/tmp` per confined program, owner-only modes
+for its own storage (Wine checks them), `fchdir`, `statfs` and
+`fstatfs`. Wine's client now connects to `wineserver`.
+
+Gap 2 is closed for Wine's use (2026-12-08): `MAP_SHARED` of a file
+shares pages among the mappings of one open file, which is how
+wineserver and its clients share the user shared data and the session
+memory; shared anonymous mappings work across `fork`. Wine now gets to
+starting `wineboot`.
+
+Gap 5 is closed (2026-12-08): real Linux signal frames (`ucontext_t`
+with every register and the FPU state), `rt_sigreturn` of changed
+contexts, CPU faults delivered as `SIGSEGV`, `SIGILL`, `SIGFPE`,
+`SIGTRAP` and `SIGBUS`, `SA_ONSTACK` with `sigaltstack`, `umask` and
+`tgkill`. Wine no longer reports signal errors.
+
+Gap 6 is half closed (2026-12-08): `ARCH_SET_GS` and `ARCH_GET_GS`
+give each thread its own GS base, where Wine keeps the TEB. Without it
+`wineboot` looped forever on a fault it could not handle. 32-bit code
+segments are still missing.
+
+Symlinks (2026-12-08): Wine finds `C:` through the link
+`dosdevices/c:` to `../drive_c`. OPOS now stores links on FAT as Cygwin
+does (a SYSTEM file with `!<symlink>` and the target) and allows
+`:` and the other characters Windows forbids in names, stored as
+U+F000 plus the character (`docs/linux-programs.md`). Windows code
+runs now.
+
+First Windows output (2026-12-08): `winelaunch cmd /c echo hello`
+prints `hello`. What it took:
+
+- 1024 descriptors per process and 1024 open files system wide
+  (wineserver keeps a socket, pipe and file per client; at 64 it ran
+  out, which looked like `shell32.dll` failing to load), and `poll`
+  with up to 1024 entries (wineserver polls them all).
+- Copy-on-write: Wine maps read-only views `MAP_PRIVATE`, and the
+  session memory wineserver keeps writing must show through until the
+  client writes (`Session object id doesn't match`).
+- Timed `FUTEX_WAIT` and `FUTEX_WAIT_BITSET` (they returned `ENOSYS`,
+  and a thread spun on them).
+- `tgkill` and `kill` to processes of the same program (same account
+  and private folder): wineserver signals clients it did not start.
+- Console descriptors 0-2 passed with `SCM_RIGHTS` (Wine hands its
+  standard handles to wineserver), `getrusage`, the `utime` family
+  (they check the file and change nothing), and `ENOTSUP` from the
+  `xattr` calls (Wine then keeps DOS attributes elsewhere).
+
+Creating a new prefix (`wineboot`) takes more than Wine's 5-minute
+wait in QEMU, so the first command fails (`start.exe` misses its DLLs);
+the next one works. Services that must start within 10 seconds
+(`MountMgr`, `PlugPlay`, `nsiproxy`) often miss it. Both are speed,
+not missing calls. In QEMU, test with AHCI (`-M q35`): on IDE, disk
+reads are 20 times slower and even `winedevice.exe` times out. Still
+unimplemented: `epoll` (Wine falls back to `poll`) and `userfaultfd`
+(323, optional).
 
 Still open: which Wine release has the most complete Wayland driver.
 
@@ -88,12 +144,11 @@ From `docs/linux-compat.md` and `docs/linux-programs.md`:
    sockets, pipes and descriptors that wineserver hands out.
 5. **Signals with full context.** Wine turns `SIGSEGV`, `SIGILL`,
    `SIGTRAP` and `SIGFPE` into Windows exceptions. It reads and changes
-   the registers in `ucontext_t` and returns through `rt_sigreturn`.
-   OPOS delivers `SA_SIGINFO` but has not been tested with changed
-   contexts.
-6. **Segments.** Wine uses `ARCH_SET_GS` (OPOS has only
-   `ARCH_SET_FS`) and runs 32-bit code with a 32-bit user code
-   segment in the GDT, as Linux has.
+   the registers in `ucontext_t` and returns through `rt_sigreturn`
+   (done: see above).
+6. **Segments.** Wine uses `ARCH_SET_GS` (done: see above) and runs
+   32-bit code with a 32-bit user code segment in the GDT, as Linux
+   has.
 7. **Graphics.** No X11 or Wayland server.
 8. **Sound.** No ALSA devices (`/dev/snd`). Wine's `winealsa.drv` uses
    them through alsa-lib.

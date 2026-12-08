@@ -92,11 +92,35 @@ Symlinks (2026-12-08): Wine finds `C:` through the link
 does (a SYSTEM file with `!<symlink>` and the target) and allows
 `:` and the other characters Windows forbids in names, stored as
 U+F000 plus the character (`docs/linux-programs.md`). Windows code
-runs now: `wineboot` starts, then fails to delay-load `shell32.dll`
-(`SHGetSpecialFolderPathW`), and wineserver ends on an assertion
-(`release_object: obj->refcount`). Missing calls: the `xattr` calls
-(190, 191, 193; Wine keeps DOS attributes there), `epoll` (Wine falls
-back to `poll`) and `userfaultfd` (323, optional).
+runs now.
+
+First Windows output (2026-12-08): `winelaunch cmd /c echo hello`
+prints `hello`. What it took:
+
+- 1024 descriptors per process and 1024 open files system wide
+  (wineserver keeps a socket, pipe and file per client; at 64 it ran
+  out, which looked like `shell32.dll` failing to load), and `poll`
+  with up to 1024 entries (wineserver polls them all).
+- Copy-on-write: Wine maps read-only views `MAP_PRIVATE`, and the
+  session memory wineserver keeps writing must show through until the
+  client writes (`Session object id doesn't match`).
+- Timed `FUTEX_WAIT` and `FUTEX_WAIT_BITSET` (they returned `ENOSYS`,
+  and a thread spun on them).
+- `tgkill` and `kill` to processes of the same program (same account
+  and private folder): wineserver signals clients it did not start.
+- Console descriptors 0-2 passed with `SCM_RIGHTS` (Wine hands its
+  standard handles to wineserver), `getrusage`, the `utime` family
+  (they check the file and change nothing), and `ENOTSUP` from the
+  `xattr` calls (Wine then keeps DOS attributes elsewhere).
+
+Creating a new prefix (`wineboot`) takes more than Wine's 5-minute
+wait in QEMU, so the first command fails (`start.exe` misses its DLLs);
+the next one works. Services that must start within 10 seconds
+(`MountMgr`, `PlugPlay`, `nsiproxy`) often miss it. Both are speed,
+not missing calls. In QEMU, test with AHCI (`-M q35`): on IDE, disk
+reads are 20 times slower and even `winedevice.exe` times out. Still
+unimplemented: `epoll` (Wine falls back to `poll`) and `userfaultfd`
+(323, optional).
 
 Still open: which Wine release has the most complete Wayland driver.
 

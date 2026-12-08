@@ -14,7 +14,7 @@ struct vfs_resolved_node {
     struct fat16_node node;
 };
 
-#define VFS_OPEN_OBJECT_CAPACITY 32
+#define VFS_OPEN_OBJECT_CAPACITY 256
 #define VFS_INITRAMFS_INODE_BASE 0x100000000ULL
 
 enum vfs_backend {

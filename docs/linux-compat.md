@@ -110,9 +110,10 @@ not wait behind every busy task. Keyboard reads atomically block on a scheduler 
 IRQ1 queues a character and wakes matching tasks without a lost-wakeup window.
 Each user process now has a process control block that owns its PID, lifecycle
 and fault state, address space, bounded image segments and pages, stack page, heap,
-anonymous mappings, current directory, and 64 descriptor slots numbered
-0 through 63. Opens allocate slots 3 through 63; 128 descriptions are open
-system wide. Processes start in `/`; spawned children inherit the parent's
+anonymous mappings, current directory, and 1024 descriptor slots numbered
+0 through 1023. Opens allocate slots 3 through 1023; 1024 descriptions
+and 256 pipes are open system wide (wineserver keeps a socket, pipe and
+file per client). `poll` takes up to 1024 entries. Processes start in `/`; spawned children inherit the parent's
 current directory. Path resolution canonicalizes repeated separators, `.`, and
 `..` against the global mount namespace without traversing above `/`.
 Each open creates an open-file description with its own offset and access mode.
@@ -387,7 +388,13 @@ shared with `fork` children. Pages ever mapped writable go back to the
 file (up to its size) on `msync` and when their last mapping goes; the
 mapping keeps the file open until then. Separate `open` calls of one
 file do not share pages, and `read`/`write` see mapped changes only
-once written back. Demand paging and writable-executable mappings are
+once written back. A `MAP_PRIVATE` map of a file that is `MAP_SHARED`
+elsewhere uses the shared pages read-only and copies a page on its first
+write (also when the kernel writes it, as `read` does), so until then it
+shows later changes to the file, as on Linux. Wine relies on this for
+its read-only views of wineserver's session memory. Other private file
+maps are copies made at `mmap` time. Extended attribute calls
+(`getxattr` and the rest) fail with `ENOTSUP`. Demand paging and writable-executable mappings are
 not implemented. Anonymous `PROT_NONE` pages are reservations that cost
 no memory; `mprotect` gives each a zeroed page when it becomes usable,
 so musl can allocate guarded thread stacks and Wine can reserve large
@@ -419,11 +426,16 @@ child that ends sends `SIGCHLD` to its parent. Thread-style Linux `clone` shares
 signal-handler state while giving each thread its own stack, TLS base, TID,
 signal mask, FPU state, scheduler context, and saved syscall return stack.
 `set_tid_address`, `gettid`, robust-list registration, `rt_sigprocmask`, and
-untimed `FUTEX_WAIT`/`FUTEX_WAKE` (including private variants) support musl's
-pthread create/join lifecycle. Thread exit clears the configured child TID and
-wakes one joiner. Robust-futex owner-death recovery, timed/PI futex operations,
+`FUTEX_WAIT`/`FUTEX_WAKE` and their `_BITSET` forms (including private
+variants) support musl's pthread create/join lifecycle. `FUTEX_WAIT` takes a
+relative timeout, `FUTEX_WAIT_BITSET` an absolute one on `CLOCK_MONOTONIC` or,
+with `FUTEX_CLOCK_REALTIME`, `CLOCK_REALTIME`; both end on 10 ms timer ticks
+and return `ETIMEDOUT`. The bitset is not kept: every waiter matches.
+Thread exit clears the configured child TID and
+wakes one joiner. Robust-futex owner-death recovery, PI futex operations,
 actual signal delivery, general clone flag combinations, `clone3`, and `vfork`
-are not implemented. Copy-on-write and process groups are also absent. The
+are not implemented. Copy-on-write (except for private maps of shared files,
+above) and process groups are also absent. The
 per-task syscall return stack prevents a blocking thread from having its user
 RSP overwritten by another thread's syscall. The regression proves writable
 data, stack, and mmap isolation,

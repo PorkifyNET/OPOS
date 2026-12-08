@@ -86,8 +86,10 @@ In the order the next programs are likely to hit them.
 4. **Terminal.** Done in step 5 (see there). Still missing: `SIGWINCH`
    on resize, mouse reporting, Unicode beyond ASCII, function keys,
    job control (Ctrl+Z, process groups).
-5. **Signals between processes.** `kill` and `tgkill` to other
-   processes, process groups, `SIGCHLD`.
+5. **Signals between processes.** `kill` and `tgkill` reach the
+   processes a process started and those of the same program (same
+   account and private folder). Missing: other processes, process
+   groups.
 6. **Locks.** Record locks are granted at once and not tracked: two
    processes writing one SQLite database could corrupt it. Fine while
    each program has its own storage; needed before shared files.
@@ -371,8 +373,10 @@ it with the rest of the Store, run `make store STORE_LINUX="lua sqlite busybox"`
   showed its prompt before commands ended.
 - **`SIGCHLD`.** A parent gets it when a child ends.
 - **`rt_sigsuspend` (130).** Waits with a temporary mask.
-- **`kill` (62).** A process may signal itself and the processes it
-  started.
+- **`kill` (62).** A process may signal itself, the processes it
+  started, and processes of the same program: the same account and
+  the same private folder (they can already change each other's
+  files).
 - **`nanosleep`.** A signal interrupts it (Ctrl+C on `sleep`).
 - **Process groups.** `getpgrp`, `getpgid`, `getsid`, `setpgid` and
   `setsid` treat every process as its own group and session.
@@ -450,7 +454,13 @@ Kernel changes:
 - **`sigaltstack` (131), `SA_ONSTACK`, `umask` (95), `tgkill` (234).**
   Each thread has its own alternate stack. `umask` is kept and reported;
   FAT has no permission bits to apply it to. `tgkill` signals a thread of
-  the calling process.
+  any process `kill` may signal (wineserver signals its clients).
+- **`getrusage` (98), `utime`, `utimes`, `futimesat`, `utimensat`.**
+  `getrusage` reports zeros (no CPU time per process yet). FAT keeps
+  no times OPOS reports, so the `utime` calls check the file and change
+  nothing.
+- **Console descriptors with `SCM_RIGHTS`.** Descriptors 0-2 still on
+  the console become an open `/dev/tty` when passed, as `dup` makes them.
 - **`membarrier` (324).** OPOS runs all threads on one CPU, so the
   barrier commands return at once. musl calls it in `dlopen`.
 - **Faults.** A user page fault also logs the faulting address.

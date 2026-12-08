@@ -51,7 +51,8 @@ _start:
     movq $-1, %r8
     xorq %r9, %r9
     syscall
-    cmpq $0x10000000, %rax
+    movabsq $0x7f0000000000, %r11
+    cmpq %r11, %rax
     jne 1f
     movq $0x1122, (%rax)
     movq $10, data_sentinel(%rip)
@@ -94,7 +95,8 @@ _start:
     jne 1f
     cmpq $30, -16(%rsp)
     jne 1f
-    cmpq $0x1122, 0x10000000
+    movabsq $0x7f0000000000, %r11
+    cmpq $0x1122, (%r11)
     jne 1f
     movq $158, %rax
     movq $0x1003, %rdi
@@ -121,7 +123,7 @@ _start:
     cmpq $-10, %rax
     jne 1f
     movq $11, %rax
-    movq $0x10000000, %rdi
+    movabsq $0x7f0000000000, %rdi
     movq $4096, %rsi
     syscall
     testq %rax, %rax
@@ -147,7 +149,8 @@ _start:
     movq $4, %r8
     xorq %r9, %r9
     syscall
-    cmpq $0x10000000, %rax
+    movabsq $0x7f0000000000, %r11
+    cmpq %r11, %rax
     jne 1f
     movq %rax, %r15
     cmpl $0x464c457f, (%r15)
@@ -167,7 +170,8 @@ _start:
     movq $4, %r8
     xorq %r9, %r9
     syscall
-    cmpq $0x10000000, %rax
+    movabsq $0x7f0000000000, %r11
+    cmpq %r11, %rax
     jne 1f
     movq %rax, %r15
     movb $0, (%r15)
@@ -204,7 +208,8 @@ _start:
     movq $4, %r8
     movq $4096, %r9
     syscall
-    cmpq $0x10000000, %rax
+    movabsq $0x7f0000000000, %r11
+    cmpq %r11, %rax
     jne 1f
     movq %rax, %r15
     movq $11, %rax
@@ -333,7 +338,8 @@ _start:
     movq $-1, %r8
     xorq %r9, %r9
     syscall
-    cmpq $0x10000000, %rax
+    movabsq $0x7f0000000000, %r11
+    cmpq %r11, %rax
     jne 1f
     movq $22, %rax
     leaq pipe_descriptors(%rip), %rdi
@@ -344,7 +350,7 @@ _start:
     movl pipe_descriptors+4(%rip), %r14d
     movq $1, %rax
     movq %r14, %rdi
-    movq $0x10000000, %rsi
+    movabsq $0x7f0000000000, %rsi
     movq $4096, %rdx
     syscall
     cmpq $4096, %rax
@@ -392,7 +398,7 @@ _start:
     testq %rax, %rax
     jne 1f
     movq $11, %rax
-    movq $0x10000000, %rdi
+    movabsq $0x7f0000000000, %rdi
     movq $4096, %rsi
     syscall
     testq %rax, %rax
@@ -432,11 +438,13 @@ _start:
     jne 1f
     cmpq $30, -16(%rsp)
     jne 1f
-    cmpq $0x1122, 0x10000000
+    movabsq $0x7f0000000000, %r11
+    cmpq $0x1122, (%r11)
     jne 1f
     movq $20, data_sentinel(%rip)
     movq $40, -16(%rsp)
-    movq $0x3344, 0x10000000
+    movabsq $0x7f0000000000, %r11
+    movq $0x3344, (%r11)
     movq $8, %rax
     movq $3, %rdi
     movq $1, %rsi

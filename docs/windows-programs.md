@@ -34,9 +34,39 @@ Why 2:
   A Wayland server is much smaller than an X server, so OPOS needs no
   X11.
 
-To check at the start of step 1: whether Wine builds with musl (Alpine
-Linux ships a musl Wine, so it should), and which Wine release has the
-most complete Wayland driver.
+Checked on 2026-12-08: Wine 11.0 (unchanged, SHA-256
+`c07a6857933c1fc60dff5448d79f39c92481c1e9db5aa628db9d0358446e0701`)
+builds with musl inside an Alpine 3.25 root, with
+`--enable-archs=i386,x86_64` and no X11, Wayland or sound. On Linux it
+runs `cmd`, and 64-bit and 32-bit MinGW test programs write files and
+catch an access violation. Building with the host's gcc and musl specs
+does not work: the host's `libgcc_eh` needs glibc's `_dl_find_object`.
+musl finds Wine's `ntdll.so` only through `LD_LIBRARY_PATH`
+(`lib/wine/x86_64-unix`). Wine runs from `bin/wine`, a symlink that FAT
+cannot keep, so a package starts `lib/wine/x86_64-unix/wine`.
+Installed and stripped, Wine is about 500 MB.
+
+On OPOS (QEMU), Wine must sit in `<volume>/Programs/<folder>` so the
+sandbox lets it read its own files, and needs an account for a
+writable prefix. It then gets as far as `wine-preloader`, which cannot
+reserve `0x10000-0x68000000`, `0x7f000000-0x7fff0000` and the top of
+user space (gap 1 below), and calls `prctl` (157). Fixed on the way:
+`realpath()` failed for every program started from a disk, because
+`readlink` refused the folders on the way to the program's own file.
+
+Gap 1 is closed (2026-12-08). User space now looks like Linux: PIE
+programs at `0x555555554000`, the dynamic linker and `mmap` from
+`0x7f0000000000`, the stack page at `0x7ffffcfff000`, and `mmap` may use
+anything from `0x10000` up to `0x7ffffffff000` outside the program,
+its heap and its stack. Anonymous `PROT_NONE` pages cost no memory
+until `mprotect` makes them usable, and `munmap` of unmapped pages
+succeeds. `prctl` (157) answers `PR_SET_NAME`/`PR_GET_NAME`, anonymous
+`mmap` ignores its fd, and `clone(CLONE_VM | CLONE_VFORK)` (musl's
+`posix_spawn`) runs as a fork. Wine now gets through the preloader and
+`ntdll` and starts `wineserver`, which stops at `mkdir /tmp/.wine-1000`
+(the sandbox gives no `/tmp`) and `sock_check_pollhup()`.
+
+Still open: which Wine release has the most complete Wayland driver.
 
 ## What OPOS lacks today
 
@@ -44,9 +74,9 @@ From `docs/linux-compat.md` and `docs/linux-programs.md`:
 
 1. **Address space.** Windows programs expect the low 4 GiB: 32-bit
    programs live there, and many load at fixed addresses such as
-   `0x400000`. OPOS puts PIE programs at `0x04000000`, the dynamic
+   `0x400000`. OPOS put PIE programs at `0x04000000`, the dynamic
    linker at `0x10000000` and the stack below `0x80000000`, and
-   `mmap` has a 1 GiB area. Wine reserves large `PROT_NONE` ranges at
+   `mmap` had a 1 GiB area (done: see above). Wine reserves large `PROT_NONE` ranges at
    fixed addresses and expects `MAP_NORESERVE` to cost nothing; OPOS
    backs `PROT_NONE` pages with memory.
 2. **`MAP_SHARED`.** Not implemented. Wine and wineserver share

@@ -113,14 +113,30 @@ prints `hello`. What it took:
   (they check the file and change nothing), and `ENOTSUP` from the
   `xattr` calls (Wine then keeps DOS attributes elsewhere).
 
-Creating a new prefix (`wineboot`) takes more than Wine's 5-minute
-wait in QEMU, so the first command fails (`start.exe` misses its DLLs);
-the next one works. Services that must start within 10 seconds
-(`MountMgr`, `PlugPlay`, `nsiproxy`) often miss it. Both are speed,
-not missing calls. In QEMU, test with AHCI (`-M q35`): on IDE, disk
-reads are 20 times slower and even `winedevice.exe` times out. Still
-unimplemented: `epoll` (Wine falls back to `poll`) and `userfaultfd`
-(323, optional).
+First run (2026-12-09): a new prefix now takes about 3 minutes in
+QEMU, and the first `cmd /c echo hello` prints `hello` (before, setup
+passed Wine's 5-minute wait and the first command failed). Profiling
+the guest (RIP samples through the QEMU monitor) found three causes:
+
+- `poll` and `select` slept a whole timer tick even when a pipe had
+  data, so every wineserver request waited up to 10 ms. Pipe and
+  `AF_UNIX` changes now wake them at once.
+- Listing a FAT directory read it from the start for every entry (time
+  growing with the square of its size; `system32` has 800 files), and
+  every entry read walked the cluster chain. Listings now continue where
+  the last call stopped, and a walk follows the chain once.
+- Wine makes its 32-bit FS selector with `set_thread_area` through
+  `int $0x80`, which OPOS lacked. Wine then loaded a bad selector after
+  every system call and recovered from the fault: over 100,000 faults
+  a second. OPOS now has the TLS entries and starts programs with null
+  FS and GS selectors (they held the boot loader's selector).
+
+Still slow: services that must start within 10 seconds sometimes miss
+it. `winedevice.exe` crashes loading `winebus.sys` (heap handle 0; USB
+and HID devices) and once `start.exe` failed with `ShellExecuteEx
+failed` right after it; neither stops `cmd`. In QEMU, test with AHCI
+(`-M q35`): on IDE, disk reads are 20 times slower. Still unimplemented:
+`epoll` (Wine falls back to `poll`) and `userfaultfd` (323, optional).
 
 Still open: which Wine release has the most complete Wayland driver.
 
@@ -148,7 +164,8 @@ From `docs/linux-compat.md` and `docs/linux-programs.md`:
    (done: see above).
 6. **Segments.** Wine uses `ARCH_SET_GS` (done: see above) and runs
    32-bit code with a 32-bit user code segment in the GDT, as Linux
-   has.
+   has (selector `0x23` and the TLS entries are there; running 32-bit
+   code is not tested yet, and FS must survive task switches).
 7. **Graphics.** No X11 or Wayland server.
 8. **Sound.** No ALSA devices (`/dev/snd`). Wine's `winealsa.drv` uses
    them through alsa-lib.

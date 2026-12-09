@@ -13,6 +13,13 @@ gdt_load:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
+    /* FS and GS hold the null selector, as on Linux: the boot
+       loader left its own data selector there, which user code
+       that saves and reloads FS (Wine) cannot load. The bases
+       come from the MSRs, written later. */
+    xorl %eax, %eax
+    movw %ax, %fs
+    movw %ax, %gs
     ret
 
 .global tss_load

@@ -95,7 +95,16 @@ time left. Realtime clock IDs and actual wall-clock time are not available. `arc
 supports `ARCH_SET_FS` and `ARCH_GET_FS`, with nonzero FS bases required to
 refer to a mapped user address, and `ARCH_SET_GS` and `ARCH_GET_GS`: each
 thread keeps its own GS base across task switches; threads and `fork`
-children inherit it and `execve` clears it.
+children inherit it and `execve` clears it. Programs start with null FS
+and GS selectors, as on Linux. `set_thread_area` (243) and
+`get_thread_area` (244) of the 32-bit ABI work through `int $0x80`: each
+thread has three TLS descriptors in GDT entries 12-14 (selectors `0x63`,
+`0x6b`, `0x73`), 32-bit data segments only, written into the GDT on every
+task switch; threads and `fork` children inherit them and `execve` clears
+them. Selector `0x23` is a 32-bit user code segment, as on Linux. A
+selector loaded into FS keeps its base only until the next task switch,
+which writes the FS base register (enough for Wine's 64-bit code; 32-bit
+code will need more).
 
 ## Scheduler, processes and descriptors
 
@@ -172,7 +181,9 @@ missing, so `getaddrinfo` works unchanged.
 
 `poll`, `ppoll`, `select` and `pselect6` report readiness for sockets and
 pipes (regular files are always ready; console input is never reported
-ready). `fcntl` handles `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`,
+ready). A write to a pipe or `AF_UNIX` socket, a read that makes room, a
+close and a new connection wake them at once; network sockets are checked
+every timer tick. `fcntl` handles `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`,
 `F_GETFL` and `F_SETFL`. `open` accepts and ignores `O_LARGEFILE` and
 `O_NOCTTY`, which musl adds on its own.
 

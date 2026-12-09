@@ -328,8 +328,17 @@ static bool cached_read_run(uint32_t first, uint8_t count, uint8_t *buffer) {
     return true;
 }
 
+/* Counts writes, so callers can tell a directory they read is unchanged
+   (fat16_write_count). */
+static uint64_t write_count;
+
+uint64_t fat16_write_count(void) {
+    return write_count;
+}
+
 static bool fat_write_sectors(uint32_t first_sector, uint8_t sector_count,
                               const uint8_t *buffer) {
+    write_count++;
     if (directory_cache_valid && directory_cached_sector >= first_sector
         && directory_cached_sector - first_sector < sector_count) {
         const uint8_t *source = (const uint8_t *)buffer
@@ -2211,15 +2220,98 @@ static size_t format_short_name(const struct fat16_node *node, char *name,
     return length;
 }
 
+/* A walk through one directory's entries: its capacity, found once, and
+   the cluster holding the last entry read, so the next entries need no
+   walk of the chain from its start. */
+struct directory_walk {
+    bool started;
+    size_t capacity;
+    size_t cluster_index;
+    uint32_t cluster;
+};
+
+/* Entry index of the walk's directory, as fat16_directory_node_at reads
+   it (the sector stays in directory_sector_buffer). */
+static bool directory_walk_entry(uint32_t directory_cluster, size_t index,
+                                 struct directory_walk *walk,
+                                 struct fat16_node *node) {
+    if (index >= walk->capacity) {
+        return false;
+    }
+    uint32_t sector;
+    uint16_t offset;
+    if (directory_cluster == 0 && !volume.fat32) {
+        sector = volume.first_root_sector
+            + (uint32_t)(index * FAT16_DIRECTORY_ENTRY_SIZE / SECTOR_SIZE);
+        offset = (uint16_t)(index * FAT16_DIRECTORY_ENTRY_SIZE % SECTOR_SIZE);
+    } else {
+        size_t entries_per_cluster = (size_t)volume.sectors_per_cluster
+            * SECTOR_SIZE / FAT16_DIRECTORY_ENTRY_SIZE;
+        size_t cluster_index = index / entries_per_cluster;
+        if (walk->cluster == 0 || cluster_index < walk->cluster_index) {
+            if (!fat16_cluster_at(directory_start_cluster(directory_cluster),
+                                  (uint32_t)cluster_index, &walk->cluster)) {
+                walk->cluster = 0;
+                return false;
+            }
+            walk->cluster_index = cluster_index;
+        }
+        while (walk->cluster_index < cluster_index) {
+            uint32_t next;
+            bool end_of_chain;
+            if (!fat16_get_next_cluster(walk->cluster, &next, &end_of_chain)
+                || end_of_chain) {
+                walk->cluster = 0;
+                return false;
+            }
+            walk->cluster = next;
+            walk->cluster_index++;
+        }
+        size_t entry_in_cluster = index % entries_per_cluster;
+        sector = volume.first_data_sector
+            + (uint32_t)(walk->cluster - 2) * volume.sectors_per_cluster
+            + (uint32_t)(entry_in_cluster * FAT16_DIRECTORY_ENTRY_SIZE
+                         / SECTOR_SIZE);
+        offset = (uint16_t)(entry_in_cluster * FAT16_DIRECTORY_ENTRY_SIZE
+                            % SECTOR_SIZE);
+    }
+    if (!directory_read_sector(sector)) {
+        return false;
+    }
+    fat16_node_from_raw(node, directory_sector_buffer + offset, sector, offset);
+    node->directory_cluster = directory_cluster;
+    node->entry_index = (uint32_t)index;
+    return true;
+}
+
+static bool directory_walk_next(uint32_t directory_cluster, size_t *cursor,
+                                struct fat16_node *node, char *name,
+                                size_t name_capacity, size_t *name_length,
+                                struct directory_walk *walk);
+
 bool fat16_directory_next(uint32_t directory_cluster, size_t *cursor,
                           struct fat16_node *node, char *name,
                           size_t name_capacity, size_t *name_length) {
-    size_t capacity;
+    struct directory_walk walk = {0};
+    return directory_walk_next(directory_cluster, cursor, node, name,
+                               name_capacity, name_length, &walk);
+}
+
+static bool directory_walk_next(uint32_t directory_cluster, size_t *cursor,
+                                struct fat16_node *node, char *name,
+                                size_t name_capacity, size_t *name_length,
+                                struct directory_walk *walk) {
     if (cursor == NULL || node == NULL || name == NULL || name_capacity == 0
-        || name_length == NULL
-        || !fat16_directory_capacity(directory_cluster, &capacity)) {
+        || name_length == NULL) {
         return false;
     }
+    if (!walk->started) {
+        if (!fat16_directory_capacity(directory_cluster, &walk->capacity)) {
+            return false;
+        }
+        walk->started = true;
+    }
+    size_t capacity = walk->capacity;
     uint16_t long_name[LFN_MAX_ENTRIES * LFN_CHARACTERS_PER_ENTRY];
     size_t long_entries = 0;
     size_t long_total = 0;
@@ -2227,7 +2319,7 @@ bool fat16_directory_next(uint32_t directory_cluster, size_t *cursor,
     uint8_t checksum = 0;
     for (; *cursor < capacity; (*cursor)++) {
         struct fat16_node entry;
-        if (!fat16_directory_node_at(directory_cluster, *cursor, &entry)) {
+        if (!directory_walk_entry(directory_cluster, *cursor, walk, &entry)) {
             return false;
         }
         if (entry.name[0] == 0) {
@@ -2239,7 +2331,7 @@ bool fat16_directory_next(uint32_t directory_cluster, size_t *cursor,
             continue;
         }
         if (entry.attributes == FAT16_ATTRIBUTE_LONG_NAME) {
-            /* fat16_directory_node_at left the sector in the cache. */
+            /* directory_walk_entry left the sector in the cache. */
             const uint8_t *raw = directory_sector_buffer + entry.entry_offset;
             size_t sequence = raw[0] & 0x1f;
             if ((raw[0] & LFN_LAST_ENTRY) != 0) {
@@ -2310,9 +2402,10 @@ bool fat16_lookup_name(uint32_t directory_cluster, const char *name,
     struct fat16_node candidate;
     char candidate_name[FAT16_LONG_NAME_MAX + 1];
     size_t candidate_length;
-    while (fat16_directory_next(directory_cluster, &cursor, &candidate,
-                                candidate_name, sizeof(candidate_name),
-                                &candidate_length)) {
+    struct directory_walk walk = {0};
+    while (directory_walk_next(directory_cluster, &cursor, &candidate,
+                               candidate_name, sizeof(candidate_name),
+                               &candidate_length, &walk)) {
         if (names_equal_ignore_case(candidate_name, candidate_length,
                                     name, length)) {
             *node = candidate;

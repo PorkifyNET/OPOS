@@ -5,6 +5,7 @@
 #include "desktop.h"
 #include "elf.h"
 #include "initramfs.h"
+#include "interrupts.h"
 #include "keyboard.h"
 #include "memory.h"
 #include "paging.h"
@@ -509,6 +510,7 @@ struct user_thread_job {
     uintptr_t robust_list;
     uint64_t signal_mask;
     uint64_t gs_base;
+    uint64_t tls[3];
     struct linux_syscall_frame frame;
 };
 
@@ -540,6 +542,7 @@ struct user_child_job {
     struct linux_syscall_frame fork_frame;
     uint64_t fork_signal_mask;
     uint64_t fork_gs_base;
+    uint64_t fork_tls[3];
     size_t cwd_length;
     char cwd[USER_FILE_PATH_CAPACITY];
     struct permission_identity identity;
@@ -740,6 +743,15 @@ static int64_t user_linux_kill(struct user_process *process,
 static struct user_process *user_running_process(uint64_t process_id);
 static bool user_process_signal_one(struct user_process *process,
                                     uint64_t signal_number);
+
+/* Waiters in poll, select and socket calls (user_socket_wait). Pipe and
+   AF_UNIX changes wake them at once; network sockets are polled each
+   tick. */
+static uint8_t user_socket_event;
+
+static void user_poll_wake(void) {
+    scheduler_wake_event(&user_socket_event);
+}
 static struct user_process *user_running_process(uint64_t process_id);
 static bool user_may_signal(const struct user_process *sender,
                             const struct user_process *receiver);
@@ -1638,12 +1650,101 @@ bool user_exception_dispatch(uint64_t vector, void *saved_frame) {
     return true;
 }
 
+/*
+ * set_thread_area (243) and get_thread_area (244) of the 32-bit Linux
+ * ABI, through int $0x80 (the OPOS calls there are 1-5). A struct
+ * user_desc sets one of the GDT entries 12-14 for this thread; entry -1
+ * takes a free one and reports it. Only 32-bit data segments, as on
+ * Linux. Wine makes its 32-bit FS selector this way; without it, it
+ * reloaded a bad selector after every system call and faulted.
+ */
+static int64_t user_linux_thread_area(bool set, uintptr_t address) {
+    if (!paging_user_range_valid(address, 16, set, false)) {
+        return -14;
+    }
+    uint32_t *info = (uint32_t *)address;
+    uint64_t tls[INTERRUPTS_TLS_ENTRIES];
+    scheduler_user_tls(tls);
+    uint32_t entry = info[0];
+    if (!set) {
+        if (entry < INTERRUPTS_TLS_FIRST
+            || entry >= INTERRUPTS_TLS_FIRST + INTERRUPTS_TLS_ENTRIES) {
+            return -22;
+        }
+        uint64_t d = tls[entry - INTERRUPTS_TLS_FIRST];
+        uint32_t type = (uint32_t)(d >> 40) & 0xf;
+        info[1] = (uint32_t)((d >> 16) & 0xffffff) | (uint32_t)(d >> 56) << 24;
+        info[2] = (uint32_t)(d & 0xffff) | (uint32_t)((d >> 48) & 0xf) << 16;
+        info[3] = (uint32_t)((d >> 54) & 1)              /* seg_32bit */
+            | ((type >> 2) & 3) << 1                      /* contents */
+            | (((type >> 1) & 1) ^ 1) << 3                /* read_exec_only */
+            | (uint32_t)((d >> 55) & 1) << 4              /* limit_in_pages */
+            | (uint32_t)(((d >> 47) & 1) ^ 1) << 5        /* seg_not_present */
+            | (uint32_t)((d >> 52) & 1) << 6;             /* useable */
+        if (d == 0) {
+            info[3] = 1u << 3 | 1u << 5;
+        }
+        return 0;
+    }
+    if (entry == UINT32_MAX) {
+        entry = 0;
+        while (entry < INTERRUPTS_TLS_ENTRIES && tls[entry] != 0) {
+            entry++;
+        }
+        if (entry == INTERRUPTS_TLS_ENTRIES) {
+            return -3; /* ESRCH, as on Linux */
+        }
+        entry += INTERRUPTS_TLS_FIRST;
+    } else if (entry < INTERRUPTS_TLS_FIRST
+               || entry >= INTERRUPTS_TLS_FIRST + INTERRUPTS_TLS_ENTRIES) {
+        return -22;
+    }
+    uint32_t base = info[1];
+    uint32_t limit = info[2];
+    uint32_t flags = info[3];
+    bool seg_32bit = (flags & 1) != 0;
+    uint32_t contents = (flags >> 1) & 3;
+    bool read_exec_only = (flags & 8) != 0;
+    bool limit_in_pages = (flags & 16) != 0;
+    bool not_present = (flags & 32) != 0;
+    bool useable = (flags & 64) != 0;
+    bool empty = base == 0 && limit == 0 && contents == 0 && read_exec_only
+        && !seg_32bit && !limit_in_pages && not_present && !useable;
+    uint64_t descriptor = 0;
+    if (!empty && !(base == 0 && limit == 0 && flags == 0)) {
+        if (!seg_32bit || contents > 1 || (flags & 128) != 0) {
+            return -22;
+        }
+        uint64_t type = (uint64_t)(read_exec_only ? 0 : 2) | contents << 2 | 1;
+        descriptor = (limit & 0xffffULL)
+            | (uint64_t)(base & 0xffffff) << 16
+            | type << 40
+            | 1ULL << 44                      /* code or data */
+            | 3ULL << 45                      /* DPL 3 */
+            | (uint64_t)(not_present ? 0 : 1) << 47
+            | (uint64_t)((limit >> 16) & 0xf) << 48
+            | (uint64_t)(useable ? 1 : 0) << 52
+            | 1ULL << 54                      /* 32-bit */
+            | (uint64_t)(limit_in_pages ? 1 : 0) << 55
+            | (uint64_t)(base >> 24) << 56;
+    }
+    tls[entry - INTERRUPTS_TLS_FIRST] = descriptor;
+    scheduler_set_user_tls(tls);
+    info[0] = entry;
+    return 0;
+}
+
 void user_syscall_dispatch(void *saved_registers) {
     struct syscall_frame *frame = saved_registers;
     struct user_process *process = scheduler_current_context();
     if (process == NULL || frame == NULL
         || frame->vector != USER_SYSCALL_VECTOR
         || frame->code_segment != 0x43) {
+        return;
+    }
+    if (frame->rax == 243 || frame->rax == 244) {
+        frame->rax = (uint64_t)user_linux_thread_area(
+            frame->rax == 243, (uintptr_t)(uint32_t)frame->rbx);
         return;
     }
 
@@ -2152,6 +2253,7 @@ static int64_t user_pipe_read(struct user_file_descriptor *file,
             }
             pipe->size -= copied;
             scheduler_wake_event(pipe);
+            user_poll_wake();
             if ((flags & (1u << 9)) != 0) {
                 __asm__ volatile ("sti" : : : "memory");
             }
@@ -2218,6 +2320,7 @@ static int64_t user_pipe_write(struct user_file_descriptor *file,
             }
             pipe->size += length;
             scheduler_wake_event(pipe);
+            user_poll_wake();
             if ((flags & (1u << 9)) != 0) {
                 __asm__ volatile ("sti" : : : "memory");
             }
@@ -2276,6 +2379,7 @@ static bool user_close_open_file(struct user_file_descriptor *file) {
         pipe->writers--;
     }
     scheduler_wake_event(pipe);
+    user_poll_wake();
     if (pipe->readers == 0 && pipe->writers == 0) {
         *pipe = (struct user_pipe){0};
     }
@@ -4268,6 +4372,7 @@ static int64_t user_linux_clone_thread(struct user_process *process,
         .frame = *frame,
     };
     job->frame.rax = 0;
+    scheduler_user_tls(job->tls);
     if ((frame->rdi & LINUX_CLONE_SETTLS) != 0) {
         job->frame.fs_base = tls;
     }
@@ -4424,6 +4529,7 @@ static int64_t user_linux_fork(struct user_process *parent,
         .started = true,
     };
     job->fork_frame.rax = 0;
+    scheduler_user_tls(job->fork_tls);
     if (!scheduler_spawn(user_child_worker, job, &job->task_id)) {
         job->state = USER_CHILD_UNUSED;
         user_discard_cloned_process(child);
@@ -4713,6 +4819,7 @@ static int64_t user_linux_execve(struct user_process *process,
         .fs_base = 0,
     };
     scheduler_set_user_gs_base(0);
+    scheduler_set_user_tls((const uint64_t[3]){0, 0, 0});
     struct user_thread *exec_thread = user_current_thread(process);
     if (exec_thread != NULL) {
         exec_thread->alt_stack = 0;
@@ -5481,8 +5588,8 @@ enum user_socket_state {
     USER_SOCKET_LISTENING,
 };
 
-/* One tick of waiting; false when the process is being killed. */
-static uint8_t user_socket_event;
+/* One tick of waiting, or less: pipe and AF_UNIX changes wake it
+   (user_poll_wake). false when the process is being killed. */
 
 static bool user_socket_wait(void) {
     net_poll();
@@ -5712,6 +5819,7 @@ static void user_unix_pipe_put(uint16_t slot, bool reader) {
         pipe->writers--;
     }
     scheduler_wake_event(pipe);
+    user_poll_wake();
     if (pipe->readers != 0 || pipe->writers != 0) {
         return;
     }
@@ -5865,6 +5973,7 @@ static void user_unix_release(struct user_file_descriptor *file) {
                                listener->pending[i][1]);
         }
         scheduler_wake_event(listener);
+        user_poll_wake();
         *listener = (struct user_unix_listener){0};
         file->unix_listener = 0;
     }
@@ -6110,6 +6219,7 @@ static int64_t user_unix_connect(struct user_process *process,
     file->pipe_send_slot = send;
     file->socket_state = USER_SOCKET_CONNECTED;
     scheduler_wake_event(listener);
+    user_poll_wake();
     return 0;
 }
 
@@ -6155,6 +6265,7 @@ static int64_t user_unix_send(struct user_process *process,
             pipe->write_total += piece;
             sent += piece;
             scheduler_wake_event(pipe);
+            user_poll_wake();
             continue;
         }
         if (nonblocking) {
@@ -6223,6 +6334,7 @@ static int64_t user_unix_receive(struct user_process *process,
             pipe->size -= piece;
             pipe->read_total += piece;
             scheduler_wake_event(pipe);
+            user_poll_wake();
             return (int64_t)piece;
         }
         if (pipe->writers == 0) {
@@ -11240,6 +11352,7 @@ static bool user_process_run_image(enum user_program program,
     scheduler_set_current_context(process);
     scheduler_set_user_fs_base(0);
     scheduler_set_user_gs_base(0);
+    scheduler_set_user_tls((const uint64_t[3]){0, 0, 0});
     scheduler_reset_fpu_state();
     uint64_t status = user_enter(entry_point, initial_stack);
     return user_finish_process(process, status, kernel_address_space,
@@ -11703,6 +11816,7 @@ static void user_child_worker(void *argument) {
             scheduler_set_current_context(process);
             scheduler_set_user_fs_base(job->fork_frame.fs_base);
             scheduler_set_user_gs_base(job->fork_gs_base);
+            scheduler_set_user_tls(job->fork_tls);
             uint64_t status = user_linux_resume(&job->fork_frame,
                                                  job->fork_stack_pointer);
             started = user_finish_process(process, status,
@@ -11768,6 +11882,7 @@ static void user_thread_worker(void *argument) {
         scheduler_set_current_context(job->process);
         scheduler_set_user_fs_base(job->frame.fs_base);
         scheduler_set_user_gs_base(job->gs_base);
+        scheduler_set_user_tls(job->tls);
         (void)user_linux_resume(&job->frame, job->stack_pointer);
     }
 

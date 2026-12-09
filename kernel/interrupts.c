@@ -27,7 +27,10 @@ static bool lapic_mapped;
 #define USER_DATA_SELECTOR 0x38
 #define USER_CODE_SELECTOR 0x40
 #define TSS_SELECTOR 0x48
-#define GDT_ENTRY_COUNT 11
+/* Index 4 (0x23) is the 32-bit user code segment and 12-14 the TLS
+   entries, at Linux's places: Wine relies on them. */
+#define USER32_CODE_SELECTOR 0x20
+#define GDT_ENTRY_COUNT 15
 #define KERNEL_STACK_SIZE 16384
 #define SYSCALL_STACK_SIZE 16384
 
@@ -197,6 +200,7 @@ static void gdt_initialize(void) {
     gdt[KERNEL_DATA_SELECTOR >> 3] = 0x00cf92000000ffffULL;
     gdt[USER_DATA_SELECTOR >> 3] = 0x00cff2000000ffffULL;
     gdt[USER_CODE_SELECTOR >> 3] = 0x00affa000000ffffULL;
+    gdt[USER32_CODE_SELECTOR >> 3] = 0x00cffa000000ffffULL;
 
     task_state_segment = (struct tss) {
         .rsp0 = (uintptr_t)(kernel_stack + sizeof(kernel_stack)),
@@ -477,6 +481,12 @@ void *irq_handler(uint64_t vector, void *interrupt_frame) {
 
 uintptr_t interrupts_task_kernel_stack(void) {
     return task_state_segment.rsp0;
+}
+
+void interrupts_set_tls(const uint64_t descriptors[INTERRUPTS_TLS_ENTRIES]) {
+    for (size_t i = 0; i < INTERRUPTS_TLS_ENTRIES; i++) {
+        gdt[INTERRUPTS_TLS_FIRST + i] = descriptors[i];
+    }
 }
 
 void interrupts_set_task_kernel_stack(uintptr_t stack_top) {

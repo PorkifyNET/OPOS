@@ -34,6 +34,9 @@ uintptr_t scheduler_linux_syscall_user_stack(void);
 void scheduler_set_user_fs_base(uint64_t fs_base);
 /* The current task's user GS base (ARCH_SET_GS), kept across switches. */
 void scheduler_set_user_gs_base(uint64_t gs_base);
+/* The current task's three set_thread_area descriptors (GDT 12-14). */
+void scheduler_set_user_tls(const uint64_t descriptors[3]);
+void scheduler_user_tls(uint64_t descriptors[3]);
 uint64_t scheduler_user_gs_base(void);
 void scheduler_reset_fpu_state(void);
 void scheduler_save_current_fpu(uint8_t state[SCHEDULER_FPU_STATE_SIZE]);

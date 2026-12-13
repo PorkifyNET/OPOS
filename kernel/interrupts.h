@@ -10,6 +10,11 @@ void interrupts_unmask_irq(uint8_t irq);
 void interrupts_enable(void);
 uintptr_t interrupts_task_kernel_stack(void);
 void interrupts_set_task_kernel_stack(uintptr_t stack_top);
+/* GDT entries 12-14 (selectors 0x63, 0x6b, 0x73): the running thread's
+   set_thread_area descriptors, as on Linux. */
+#define INTERRUPTS_TLS_ENTRIES 3
+#define INTERRUPTS_TLS_FIRST 12
+void interrupts_set_tls(const uint64_t descriptors[INTERRUPTS_TLS_ENTRIES]);
 void exception_handler(uint64_t vector, uint64_t error_code, uint64_t instruction_pointer,
                        uint64_t code_segment, void *exception_frame, void *registers);
 void *irq_handler(uint64_t vector, void *interrupt_frame);

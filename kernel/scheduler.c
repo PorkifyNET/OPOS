@@ -88,6 +88,7 @@ struct scheduler_task {
        kernel does not use %gs there); inside, swapgs moved it to
        IA32_KERNEL_GS_BASE. */
     uint64_t user_gs_base;
+    uint64_t user_tls[INTERRUPTS_TLS_ENTRIES];
     uint8_t fpu_state[FPU_STATE_SIZE] __attribute__((aligned(16)));
     uint8_t stack[SCHEDULER_STACK_SIZE] __attribute__((aligned(16)));
     uint8_t interrupt_stack[SCHEDULER_INTERRUPT_STACK_SIZE] __attribute__((aligned(16)));
@@ -328,6 +329,7 @@ static void *scheduler_switch(void *interrupt_frame) {
         }
         scheduler_write_msr(scheduler_user_gs_msr(&tasks[candidate]),
                             tasks[candidate].user_gs_base);
+        interrupts_set_tls(tasks[candidate].user_tls);
         return tasks[candidate].frame;
     }
 
@@ -391,6 +393,9 @@ bool scheduler_spawn(scheduler_task_entry entry, void *argument,
     task->kernel_gs_active = false;
     task->user_fs_base = 0;
     task->user_gs_base = 0;
+    for (size_t i = 0; i < INTERRUPTS_TLS_ENTRIES; i++) {
+        task->user_tls[i] = 0;
+    }
     scheduler_save_fpu(tasks[current_task].fpu_state);
     scheduler_copy_fpu(task->fpu_state, tasks[current_task].fpu_state);
     task->state = SCHEDULER_TASK_RUNNABLE;
@@ -500,6 +505,19 @@ void scheduler_set_user_gs_base(uint64_t gs_base) {
     tasks[current_task].user_gs_base = gs_base;
     scheduler_write_msr(scheduler_user_gs_msr(&tasks[current_task]),
                         gs_base);
+}
+
+void scheduler_set_user_tls(const uint64_t descriptors[3]) {
+    for (size_t i = 0; i < INTERRUPTS_TLS_ENTRIES; i++) {
+        tasks[current_task].user_tls[i] = descriptors[i];
+    }
+    interrupts_set_tls(tasks[current_task].user_tls);
+}
+
+void scheduler_user_tls(uint64_t descriptors[3]) {
+    for (size_t i = 0; i < INTERRUPTS_TLS_ENTRIES; i++) {
+        descriptors[i] = tasks[current_task].user_tls[i];
+    }
 }
 
 uint64_t scheduler_user_gs_base(void) {

@@ -93,6 +93,8 @@ struct fat16_volume_info {
 };
 bool fat16_use(size_t volume);
 size_t fat16_current_volume(void);
+/* Changes with every write to any volume. */
+uint64_t fat16_write_count(void);
 /* Mounts every FAT volume except the system volume (MBR partitions and
    whole-disk volumes; GPT is not read). Replaces earlier extra mounts. */
 void fat16_mount_others(void);

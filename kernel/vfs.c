@@ -1614,6 +1614,20 @@ bool vfs_object_directory_count(vfs_object_handle handle, size_t *count) {
     return true;
 }
 
+/* Where the last directory_entry_at stopped: listings ask for entry 0,
+   1, 2 and so on, and continue from there instead of from the start
+   (which made a listing take time growing with the square of its
+   size). Any write to a volume ends it. */
+static struct {
+    bool valid;
+    size_t volume;
+    uint32_t generation;
+    uint64_t write_count;
+    uint32_t directory_cluster;
+    size_t next_index;
+    size_t cursor;
+} listing_position;
+
 static bool directory_entry_at(uint32_t directory_cluster, size_t index,
                                struct vfs_directory_entry *entry) {
     if (entry == NULL) {
@@ -1621,6 +1635,16 @@ static bool directory_entry_at(uint32_t directory_cluster, size_t index,
     }
     size_t visible = 0;
     size_t cursor = 0;
+    size_t volume = fat16_current_volume();
+    uint32_t generation = fat16_volume_generation(volume);
+    if (listing_position.valid && listing_position.volume == volume
+        && listing_position.generation == generation
+        && listing_position.write_count == fat16_write_count()
+        && listing_position.directory_cluster == directory_cluster
+        && listing_position.next_index <= index) {
+        visible = listing_position.next_index;
+        cursor = listing_position.cursor;
+    }
     struct fat16_node node;
     char name[FAT16_LONG_NAME_MAX + 1];
     size_t name_length;
@@ -1629,6 +1653,13 @@ static bool directory_entry_at(uint32_t directory_cluster, size_t index,
         if (!visible_node(&node) || visible++ != index) {
             continue;
         }
+        listing_position.valid = true;
+        listing_position.volume = volume;
+        listing_position.generation = generation;
+        listing_position.write_count = fat16_write_count();
+        listing_position.directory_cluster = directory_cluster;
+        listing_position.next_index = index + 1;
+        listing_position.cursor = cursor;
         *entry = (struct vfs_directory_entry) {
             .type = (node.attributes & FAT16_ATTRIBUTE_DIRECTORY) != 0
                 ? VFS_NODE_DIRECTORY : VFS_NODE_FILE,

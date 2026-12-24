@@ -609,7 +609,7 @@ static bool user_image_buffer_reserve(enum user_image_kind kind,
 
 /* A task keeps its buffers for the next program, but not one grown past
    USER_IMAGE_KEEP for a big program: that goes back once loaded. */
-#define USER_IMAGE_KEEP (16 * 1024 * 1024)
+#define USER_IMAGE_KEEP (4 * 1024 * 1024)
 static void user_image_buffers_trim(size_t task_slot) {
     if (task_slot >= SCHEDULER_TASK_CAPACITY) {
         return;
@@ -675,12 +675,28 @@ struct user_load_pages {
     uint64_t interpreter_physical[ELF_MAX_SEGMENT_PAGES];
     uint8_t *interpreter_buffers[ELF_MAX_SEGMENT_PAGES];
 };
-static struct user_load_pages user_load_scratch[SCHEDULER_TASK_CAPACITY];
+static struct user_load_pages *user_load_scratch[SCHEDULER_TASK_CAPACITY];
 static struct user_child_job child_jobs[SCHEDULER_TASK_CAPACITY - 1];
 static struct user_thread user_threads[SCHEDULER_TASK_CAPACITY];
 static struct user_thread_job thread_jobs[SCHEDULER_TASK_CAPACITY - 1];
 static struct user_futex_queue futex_queues[SCHEDULER_TASK_CAPACITY];
 static uint64_t next_child_handle = 1;
+
+/* The task's page lists for loading a program, cleared: too big for the
+   kernel stack, so allocated (1 MiB) when a task first loads one and kept.
+   NULL: no memory. */
+static struct user_load_pages *user_load_pages_begin(size_t task_slot) {
+    if (user_load_scratch[task_slot] == NULL) {
+        uint64_t physical = physical_pages_alloc_contiguous(
+            (sizeof(struct user_load_pages) + PAGE_SIZE - 1) / PAGE_SIZE);
+        if (physical == 0) {
+            return NULL;
+        }
+        user_load_scratch[task_slot] = physical_page_to_hhdm(physical);
+    }
+    *user_load_scratch[task_slot] = (struct user_load_pages) {0};
+    return user_load_scratch[task_slot];
+}
 
 /* A process's name for the Task Manager: the last part of its path. */
 static void user_set_process_name(struct user_process *process,
@@ -4629,10 +4645,10 @@ static int64_t user_linux_execve(struct user_process *process,
         }
     }
 
-    /* Page lists for up to ELF_MAX_SEGMENT_PAGES pages are too big for
-       the kernel stack; each task has its own. */
-    struct user_load_pages *load = &user_load_scratch[task_slot];
-    *load = (struct user_load_pages) {0};
+    struct user_load_pages *load = user_load_pages_begin(task_slot);
+    if (load == NULL) {
+        return -12;
+    }
     uint64_t *image_physical = load->image_physical;
     uint8_t **image_buffers = load->image_buffers;
     uint64_t *interpreter_physical = load->interpreter_physical;
@@ -10361,6 +10377,9 @@ bool user_linux_syscall_dispatch(void *saved_registers) {
  */
 #define USER_RFLAGS_ALLOWED 0x00240cd5ULL
 #define USER_RFLAGS_FORCED 0x00000202ULL
+#define USER_USER_CODE_SELECTOR 0x43
+#define USER_USER_CODE32_SELECTOR 0x23
+#define USER_USER_DATA_SELECTOR 0x3b
 
 bool user_linux_return_check(void *saved_registers, bool exiting) {
     struct linux_syscall_frame *frame = saved_registers;
@@ -10368,7 +10387,13 @@ bool user_linux_return_check(void *saved_registers, bool exiting) {
         return exiting;
     }
     frame->flags = (frame->flags & USER_RFLAGS_ALLOWED) | USER_RFLAGS_FORCED;
-    if (frame->instruction_pointer >= USER_ADDRESS_LIMIT
+    const struct user_thread *thread =
+        user_current_thread(scheduler_current_context());
+    /* iretq to 32-bit code faults on an address above 4 GiB. */
+    bool to_32bit = thread != NULL && thread->full_return
+        && thread->full.cs == USER_USER_CODE32_SELECTOR;
+    if (frame->instruction_pointer
+            >= (to_32bit ? 1ULL << 32 : USER_ADDRESS_LIMIT)
         || frame->fs_base >= USER_ADDRESS_LIMIT
         || scheduler_linux_syscall_user_stack() >= USER_ADDRESS_LIMIT) {
         frame->rax = 128 + 11;
@@ -10395,13 +10420,12 @@ bool user_linux_return_check(void *saved_registers, bool exiting) {
 #define LINUX_SS_DISABLE 2
 #define LINUX_SS_AUTODISARM (1u << 31)
 #define LINUX_MINSIGSTKSZ 2048
-#define USER_USER_CODE_SELECTOR 0x43
-#define USER_USER_DATA_SELECTOR 0x3b
 
 /* In gregs order (REG_R8 ... REG_EFL). */
 struct user_register_set {
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, rflags;
+    uint64_t cs; /* 32-bit code (Wine) or 64-bit; handlers are 64-bit */
 };
 
 /* What exception_common saves (struct exception_frame follows it). */
@@ -10468,7 +10492,7 @@ static bool user_signal_setup(struct user_thread *thread,
     for (size_t i = 0; i < 18; i++) {
         gregs[i] = values[i];
     }
-    gregs[18] = USER_USER_CODE_SELECTOR
+    gregs[18] = regs->cs
         | (uint64_t)USER_USER_DATA_SELECTOR << 48; /* cs, gs, fs, ss */
     gregs[19] = error;
     gregs[20] = trap;
@@ -10487,6 +10511,7 @@ static bool user_signal_setup(struct user_thread *thread,
     regs->rdx = context;
     regs->rax = 0;
     regs->rflags &= ~(uint64_t)0x10500; /* TF, DF, RF */
+    regs->cs = USER_USER_CODE_SELECTOR;
     return true;
 }
 
@@ -10519,6 +10544,7 @@ static void user_syscall_registers(const struct linux_syscall_frame *frame,
         .rcx = frame->instruction_pointer,
         .rsp = scheduler_linux_syscall_user_stack(),
         .rip = frame->instruction_pointer, .rflags = frame->flags,
+        .cs = USER_USER_CODE_SELECTOR,
     };
 }
 
@@ -10544,6 +10570,7 @@ static void user_syscall_set_registers(struct user_thread *thread,
     scheduler_linux_syscall_set_user_stack(regs->rsp);
     thread->full_return = true;
     thread->full = (struct user_full_return) {
+        .cs = regs->cs,
         .rsp = regs->rsp,
         .rcx = regs->rcx,
         .r11 = regs->r11,
@@ -10561,7 +10588,6 @@ void *user_linux_full_return_block(void *saved_registers) {
     }
     thread->full_return = false;
     thread->full.rip = frame->instruction_pointer;
-    thread->full.cs = USER_USER_CODE_SELECTOR;
     thread->full.rflags = frame->flags;
     thread->full.rsp = scheduler_linux_syscall_user_stack();
     thread->full.ss = USER_USER_DATA_SELECTOR;
@@ -10586,6 +10612,8 @@ static int64_t user_linux_signal_return(struct user_thread *thread,
         return -14;
     }
     regs.rflags = (regs.rflags & USER_RFLAGS_ALLOWED) | USER_RFLAGS_FORCED;
+    regs.cs = (gregs[18] & 0xffff) == USER_USER_CODE32_SELECTOR
+        ? USER_USER_CODE32_SELECTOR : USER_USER_CODE_SELECTOR;
     uintptr_t fpstate = *(const uint64_t *)(context + LINUX_UC_FPREGS);
     if (fpstate != 0) {
         if (!paging_user_range_valid(fpstate, LINUX_FPSTATE_SIZE, false,
@@ -10708,7 +10736,7 @@ bool user_exception_signal(uint64_t vector, uint64_t error,
         .rsi = saved->rsi, .rbp = saved->rbp, .rbx = saved->rbx,
         .rdx = saved->rdx, .rax = saved->rax, .rcx = saved->rcx,
         .rsp = frame->stack_pointer, .rip = frame->instruction_pointer,
-        .rflags = frame->flags,
+        .rflags = frame->flags, .cs = frame->code_segment,
     };
     uint8_t info[LINUX_SIGINFO_SIZE] = {0};
     *(int32_t *)info = (int32_t)signal_number;
@@ -10725,7 +10753,9 @@ bool user_exception_signal(uint64_t vector, uint64_t error,
     saved->rdx = regs.rdx;
     saved->rax = regs.rax;
     frame->instruction_pointer = regs.rip;
+    frame->code_segment = regs.cs;
     frame->stack_pointer = regs.rsp;
+    frame->stack_segment = USER_USER_DATA_SELECTOR;
     frame->flags = (regs.rflags & USER_RFLAGS_ALLOWED) | USER_RFLAGS_FORCED;
     return true;
 }
@@ -10789,6 +10819,7 @@ bool user_linux_signal_deliver(void *saved_registers) {
             /* rt_sigreturn just set them: a second signal keeps them. */
             regs.rcx = thread->full.rcx;
             regs.r11 = thread->full.r11;
+            regs.cs = thread->full.cs;
         }
         if (!user_signal_setup(thread, signal_number, &action, &regs, info,
                                0, 0, 0, old_mask)) {
@@ -11147,10 +11178,10 @@ static bool user_process_run_image(enum user_program program,
         };
     }
 
-    /* Page lists for up to ELF_MAX_SEGMENT_PAGES pages are too big for
-       the kernel stack; each task has its own. */
-    struct user_load_pages *load = &user_load_scratch[task_slot];
-    *load = (struct user_load_pages) {0};
+    struct user_load_pages *load = user_load_pages_begin(task_slot);
+    if (load == NULL) {
+        return false;
+    }
     uint64_t *image_physical = load->image_physical;
     uint8_t **image_buffers = load->image_buffers;
     uint64_t *interpreter_physical = load->interpreter_physical;

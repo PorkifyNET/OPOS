@@ -13,6 +13,9 @@ void interrupts_set_task_kernel_stack(uintptr_t stack_top);
 /* GDT entries 12-14 (selectors 0x63, 0x6b, 0x73): the running thread's
    set_thread_area descriptors, as on Linux. */
 #define INTERRUPTS_TLS_ENTRIES 3
+#define USER32_CODE_SELECTOR 0x20
+#define USER_DATA_SELECTOR 0x38
+#define USER_CODE_SELECTOR 0x40
 #define INTERRUPTS_TLS_FIRST 12
 void interrupts_set_tls(const uint64_t descriptors[INTERRUPTS_TLS_ENTRIES]);
 void exception_handler(uint64_t vector, uint64_t error_code, uint64_t instruction_pointer,

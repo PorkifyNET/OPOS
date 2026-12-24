@@ -138,7 +138,33 @@ failed` right after it; neither stops `cmd`. In QEMU, test with AHCI
 (`-M q35`): on IDE, disk reads are 20 times slower. Still unimplemented:
 `epoll` (Wine falls back to `poll`) and `userfaultfd` (323, optional).
 
-Still open: which Wine release has the most complete Wayland driver.
+32-bit programs and test programs (2026-12-24): `make windows-tests`
+builds `kernel/windows_console_test.c` for 32-bit and 64-bit (console,
+file, two threads, a caught access violation). What it took:
+
+- DS, ES and FS are saved and restored on a task switch (32-bit code
+  uses them; before, it got another task's selectors).
+- A fault in 32-bit code records its code segment (`0x23`) in the signal
+  context, and `rt_sigreturn` goes back to 32-bit code. Addresses above
+  4 GiB there end the program instead of faulting in ring 0.
+- `syscall` in 32-bit code returns `ENOSYS`. On AMD processors its entry
+  address was never set, so it jumped to address 0 in ring 0.
+- 64 tasks (threads of all programs) instead of 16. Wine ran out while
+  making a prefix and reported `error 8`. A new prefix now takes about
+  130 seconds in QEMU.
+
+`/tests/musl-segment-test` checks the first three without Wine.
+
+The 64-bit program passes on OPOS as built today. The 32-bit one passes
+only with a different musl: Ubuntu's `libc.so` (1.2.4), which OPOS ships,
+has a stack protector in `syscall()`. It reads its check value through FS
+before and after the call, and Wine changes FS with that very call
+(`ARCH_SET_FS`), so musl stops the program at the first fault in 32-bit
+code. Alpine's musl (1.2.6), which Wine is built with here, has no
+protector there; with it as `MUSL_LIBC_SO`, both programs pass.
+
+Still open: which musl OPOS ships, and which Wine release has the most
+complete Wayland driver.
 
 ## What OPOS lacks today
 
@@ -164,8 +190,7 @@ From `docs/linux-compat.md` and `docs/linux-programs.md`:
    (done: see above).
 6. **Segments.** Wine uses `ARCH_SET_GS` (done: see above) and runs
    32-bit code with a 32-bit user code segment in the GDT, as Linux
-   has (selector `0x23` and the TLS entries are there; running 32-bit
-   code is not tested yet, and FS must survive task switches).
+   has (done: see above).
 7. **Graphics.** No X11 or Wayland server.
 8. **Sound.** No ALSA devices (`/dev/snd`). Wine's `winealsa.drv` uses
    them through alsa-lib.

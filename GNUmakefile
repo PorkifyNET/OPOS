@@ -22,6 +22,7 @@ MUSL_TEST_ELF := $(BUILD)/musl-test.elf
 MUSL_PTHREAD_TEST_ELF := $(BUILD)/musl-pthread-test.elf
 MUSL_SIGNAL_TEST_ELF := $(BUILD)/musl-signal-test.elf
 MUSL_NET_TEST_ELF := $(BUILD)/musl-net-test.elf
+MUSL_SEGMENT_TEST_ELF := $(BUILD)/musl-segment-test.elf
 INITRAMFS := $(BUILD)/initramfs.tar
 # Notepad is an ordinary SDK program (sdk/examples/notepad.c) shipped in
 # the initramfs as /bin/notepad.
@@ -93,7 +94,7 @@ LDFLAGS := -nostdlib -static \
 	-Wl,--build-id=none \
 	-Wl,-T,kernel/linker.ld
 
-.PHONY: all run test-disk persistence-test sound-test permissions-test package-test release store clean
+.PHONY: all run test-disk persistence-test sound-test permissions-test package-test windows-tests release store clean
 
 all: $(ISO)
 
@@ -226,6 +227,21 @@ $(MUSL_NET_TEST_ELF): kernel/musl_net_test.c
 	mkdir -p $(BUILD)
 	$(MUSL_CC) -static -Os -s -fno-stack-protector -Wl,--build-id=none $< -o $@
 
+$(MUSL_SEGMENT_TEST_ELF): kernel/musl_segment_test.c
+	mkdir -p $(BUILD)
+	$(MUSL_CC) -static -Os -s -fno-stack-protector -Wl,--build-id=none $< -o $@
+
+# Windows test programs, run by hand with Wine (needs MinGW).
+windows-tests: $(BUILD)/wintest32.exe $(BUILD)/wintest64.exe
+
+$(BUILD)/wintest32.exe: kernel/windows_console_test.c
+	mkdir -p $(BUILD)
+	i686-w64-mingw32-gcc -Os -s -Wall -Wextra -static $< -o $@
+
+$(BUILD)/wintest64.exe: kernel/windows_console_test.c
+	mkdir -p $(BUILD)
+	x86_64-w64-mingw32-gcc -Os -s -Wall -Wextra -static $< -o $@
+
 $(SDK_NOTEPAD): $(SDK_SOURCES)
 	$(MAKE) -C sdk build/notepad
 
@@ -258,7 +274,7 @@ sdk/include/opos_image.h: kernel/image.h
 sdk/lib/image.c: kernel/image.c
 	sed 's|#include "image.h"|#include "opos_image.h"|' $< > $@
 
-$(INITRAMFS): $(WALLPAPERS) $(FONTS) $(SDK_FONTTEST) $(SDK_BROWSER) $(CA_BUNDLE) $(SDK_NOTEPAD) $(SDK_FETCH) $(SDK_UPDATE) $(SDK_PKG) $(SDK_PLAY) $(SDK_NOTIFY) $(USER_ELF) $(EXEC_TEST_ELF) $(DYNAMIC_MAIN_ELF) $(DYNAMIC_PIE_MAIN_ELF) $(DYNAMIC_INTERPRETER_ELF) $(DYNAMIC_LIBRARY_ELF) $(DYNAMIC_BASE_LIBRARY_ELF) $(MUSL_TEST_ELF) $(MUSL_PTHREAD_TEST_ELF) $(MUSL_SIGNAL_TEST_ELF) $(MUSL_NET_TEST_ELF) $(MUSL_LIBC_SO)
+$(INITRAMFS): $(WALLPAPERS) $(FONTS) $(SDK_FONTTEST) $(SDK_BROWSER) $(CA_BUNDLE) $(SDK_NOTEPAD) $(SDK_FETCH) $(SDK_UPDATE) $(SDK_PKG) $(SDK_PLAY) $(SDK_NOTIFY) $(USER_ELF) $(EXEC_TEST_ELF) $(DYNAMIC_MAIN_ELF) $(DYNAMIC_PIE_MAIN_ELF) $(DYNAMIC_INTERPRETER_ELF) $(DYNAMIC_LIBRARY_ELF) $(DYNAMIC_BASE_LIBRARY_ELF) $(MUSL_TEST_ELF) $(MUSL_PTHREAD_TEST_ELF) $(MUSL_SIGNAL_TEST_ELF) $(MUSL_NET_TEST_ELF) $(MUSL_SEGMENT_TEST_ELF) $(MUSL_LIBC_SO)
 	rm -rf $(BUILD)/initramfs_root
 	mkdir -p $(BUILD)/initramfs_root/bin $(BUILD)/initramfs_root/lib $(BUILD)/initramfs_root/tests
 	cp $(USER_ELF) $(BUILD)/initramfs_root/tests/elf-test
@@ -271,6 +287,7 @@ $(INITRAMFS): $(WALLPAPERS) $(FONTS) $(SDK_FONTTEST) $(SDK_BROWSER) $(CA_BUNDLE)
 	cp $(MUSL_TEST_ELF) $(BUILD)/initramfs_root/tests/musl-test
 	cp $(MUSL_PTHREAD_TEST_ELF) $(BUILD)/initramfs_root/tests/musl-pthread-test
 	cp $(MUSL_NET_TEST_ELF) $(BUILD)/initramfs_root/tests/musl-net-test
+	cp $(MUSL_SEGMENT_TEST_ELF) $(BUILD)/initramfs_root/tests/musl-segment-test
 	cp $(MUSL_SIGNAL_TEST_ELF) $(BUILD)/initramfs_root/tests/musl-signal-test
 	cp $(SDK_NOTEPAD) $(BUILD)/initramfs_root/bin/notepad
 	cp $(SDK_FETCH) $(BUILD)/initramfs_root/bin/fetch

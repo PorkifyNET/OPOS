@@ -24,12 +24,9 @@ static bool lapic_mapped;
 #define SYSCALL_VECTOR 0x80
 #define KERNEL_CODE_SELECTOR 0x28
 #define KERNEL_DATA_SELECTOR 0x30
-#define USER_DATA_SELECTOR 0x38
-#define USER_CODE_SELECTOR 0x40
 #define TSS_SELECTOR 0x48
-/* Index 4 (0x23) is the 32-bit user code segment and 12-14 the TLS
-   entries, at Linux's places: Wine relies on them. */
-#define USER32_CODE_SELECTOR 0x20
+/* USER32_CODE_SELECTOR (0x23 with RPL 3) and the TLS entries 12-14 are
+   at Linux's places: Wine relies on them. */
 #define GDT_ENTRY_COUNT 15
 #define KERNEL_STACK_SIZE 16384
 #define SYSCALL_STACK_SIZE 16384
@@ -40,6 +37,7 @@ static bool lapic_mapped;
 #define IA32_EFER_MSR 0xc0000080u
 #define IA32_STAR_MSR 0xc0000081u
 #define IA32_LSTAR_MSR 0xc0000082u
+#define IA32_CSTAR_MSR 0xc0000083u
 #define IA32_FMASK_MSR 0xc0000084u
 #define IA32_GS_BASE_MSR 0xc0000101u
 #define IA32_KERNEL_GS_BASE_MSR 0xc0000102u
@@ -145,6 +143,7 @@ extern void syscall_stub(void);
 extern void yield_stub(void);
 extern void device_irq_stub(void);
 extern void syscall_entry(void);
+extern void syscall_entry_32(void);
 extern void gdt_load(const struct gdt_register *gdtr);
 extern void tss_load(uint16_t selector);
 
@@ -239,6 +238,7 @@ static void syscall_initialize(void) {
               ((uint64_t)(KERNEL_DATA_SELECTOR | 3) << 48)
               | ((uint64_t)KERNEL_CODE_SELECTOR << 32));
     write_msr(IA32_LSTAR_MSR, (uintptr_t)syscall_entry);
+    write_msr(IA32_CSTAR_MSR, (uintptr_t)syscall_entry_32);
     write_msr(IA32_FMASK_MSR, SYSCALL_FMASK);
     syscall_cpu_state = (struct syscall_cpu_state) {
         .user_rsp = 0,

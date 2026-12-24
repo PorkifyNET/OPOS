@@ -16631,7 +16631,7 @@ static void app_job_report(struct app_job *job) {
  * second, memory and threads. End Program (or Delete) ends the selected
  * one, as the Terminal's kill does.
  */
-#define TASKS_CAPACITY 16
+#define TASKS_CAPACITY SCHEDULER_TASK_CAPACITY
 #define TASKS_ROW_HEIGHT 24
 #define TASKS_SAMPLE_TICKS 100
 
@@ -16661,13 +16661,14 @@ static uint32_t tasks_percent(uint64_t part, uint64_t whole) {
 }
 
 static void tasks_sample(void) {
-    struct user_process_info info[TASKS_CAPACITY];
+    /* Too big for the kernel stack; only the desktop task gets here. */
+    static struct user_process_info info[TASKS_CAPACITY];
     size_t count = user_process_list(info, TASKS_CAPACITY);
     uint64_t now = timer_ticks();
     uint64_t idle = scheduler_idle_ticks();
     bool first = tasks_sample_tick == 0;
     uint64_t elapsed = now - tasks_sample_tick;
-    struct tasks_row rows[TASKS_CAPACITY];
+    static struct tasks_row rows[TASKS_CAPACITY];
     for (size_t i = 0; i < count; i++) {
         rows[i] = (struct tasks_row){
             .id = info[i].id,

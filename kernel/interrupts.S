@@ -191,6 +191,23 @@ syscall_entry:
     swapgs
     sysretq
 
+/* syscall in 32-bit code (AMD only; Intel raises #UD): ENOSYS. sysretl
+   would load a CS that the next iretq rejects, so return with iretq. */
+.global syscall_entry_32
+.type syscall_entry_32, @function
+syscall_entry_32:
+    swapgs
+    movq %rsp, %gs:0
+    movq %gs:8, %rsp
+    pushq $0x3b
+    pushq %gs:0
+    pushq %r11
+    pushq $0x23
+    pushq %rcx
+    movl $-38, %eax
+    swapgs
+    iretq
+
 /* %r13: struct user_full_return (rip, cs, rflags, rsp, ss, rcx, r11). */
 linux_full_return:
     pushq 32(%r13)

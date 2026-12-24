@@ -5,7 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SCHEDULER_TASK_CAPACITY 16
+/* Every thread of every program: starting Wine alone takes over 16. */
+#define SCHEDULER_TASK_CAPACITY 64
 #define SCHEDULER_FPU_STATE_SIZE 512
 
 typedef void (*scheduler_task_entry)(void *argument);

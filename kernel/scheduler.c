@@ -89,6 +89,11 @@ struct scheduler_task {
        IA32_KERNEL_GS_BASE. */
     uint64_t user_gs_base;
     uint64_t user_tls[INTERRUPTS_TLS_ENTRIES];
+    /* 32-bit code uses these (64-bit code ignores DS and ES, and takes
+       the FS base from its MSR). The kernel never changes them. */
+    uint16_t user_ds;
+    uint16_t user_es;
+    uint16_t user_fs;
     uint8_t fpu_state[FPU_STATE_SIZE] __attribute__((aligned(16)));
     uint8_t stack[SCHEDULER_STACK_SIZE] __attribute__((aligned(16)));
     uint8_t interrupt_stack[SCHEDULER_INTERRUPT_STACK_SIZE] __attribute__((aligned(16)));
@@ -169,6 +174,34 @@ static void scheduler_write_fs_base(uint64_t fs_base) {
     __asm__ volatile ("wrmsr" : : "a"((uint32_t)fs_base),
                       "d"((uint32_t)(fs_base >> 32)),
                       "c"(IA32_FS_BASE_MSR));
+}
+
+/* Loading a selector whose descriptor is gone would fault in ring 0:
+   the program gets the null selector instead, as on Linux. */
+static uint16_t scheduler_loadable_selector(const struct scheduler_task *task,
+                                            uint16_t selector) {
+    if ((selector & ~3) == USER_DATA_SELECTOR
+        || (selector & ~3) == USER_CODE_SELECTOR
+        || (selector & ~3) == USER32_CODE_SELECTOR) {
+        return selector;
+    }
+    size_t tls = (size_t)(selector >> 3) - INTERRUPTS_TLS_FIRST;
+    return (selector & 4) == 0 && tls < INTERRUPTS_TLS_ENTRIES
+            && (task->user_tls[tls] & (1ULL << 47)) != 0 ? selector : 0;
+}
+
+static void scheduler_save_segments(struct scheduler_task *task) {
+    __asm__ volatile ("movw %%ds, %0; movw %%es, %1; movw %%fs, %2"
+                      : "=m"(task->user_ds), "=m"(task->user_es),
+                        "=m"(task->user_fs));
+}
+
+/* After interrupts_set_tls; clears the FS base, so write that later. */
+static void scheduler_restore_segments(const struct scheduler_task *task) {
+    __asm__ volatile ("movw %w0, %%ds; movw %w1, %%es; movw %w2, %%fs"
+                      : : "r"(scheduler_loadable_selector(task, task->user_ds)),
+                          "r"(scheduler_loadable_selector(task, task->user_es)),
+                          "r"(scheduler_loadable_selector(task, task->user_fs)));
 }
 
 static void scheduler_task_trampoline(void) {
@@ -313,6 +346,9 @@ static void *scheduler_switch(void *interrupt_frame) {
         if ((frame->code_segment & 3) == 3) {
             current->user_fs_base = scheduler_read_fs_base();
         }
+        scheduler_save_segments(current);
+        interrupts_set_tls(tasks[candidate].user_tls);
+        scheduler_restore_segments(&tasks[candidate]);
         struct scheduler_interrupt_frame *candidate_frame =
             tasks[candidate].frame;
         scheduler_write_fs_base(
@@ -329,7 +365,6 @@ static void *scheduler_switch(void *interrupt_frame) {
         }
         scheduler_write_msr(scheduler_user_gs_msr(&tasks[candidate]),
                             tasks[candidate].user_gs_base);
-        interrupts_set_tls(tasks[candidate].user_tls);
         return tasks[candidate].frame;
     }
 
@@ -396,6 +431,9 @@ bool scheduler_spawn(scheduler_task_entry entry, void *argument,
     for (size_t i = 0; i < INTERRUPTS_TLS_ENTRIES; i++) {
         task->user_tls[i] = 0;
     }
+    task->user_ds = 0;
+    task->user_es = 0;
+    task->user_fs = 0;
     scheduler_save_fpu(tasks[current_task].fpu_state);
     scheduler_copy_fpu(task->fpu_state, tasks[current_task].fpu_state);
     task->state = SCHEDULER_TASK_RUNNABLE;
